@@ -15,6 +15,7 @@
 
 #include "battle_snapshot.hpp"
 #include "combat_search.hpp"
+#include "snapshot_parity.hpp"
 
 #include "combat/BattleContext.h"
 #include "constants/Cards.h"
@@ -686,6 +687,29 @@ public:
         return res;
     }
 
+    // 現在の戦闘状態を CommunicationMod 相当スナップショット経由で復元し、完全一致パリティを検証する
+    py::dict checkSnapshotParity(bool check_search = false) const {
+        py::dict out;
+        if (!inBattle) {
+            out["ok"] = true;
+            out["actions_checked"] = 0;
+            out["issues"] = py::list();
+            return out;
+        }
+        const auto rep = checkBattleSnapshotParity(gc, bc, check_search);
+        out["ok"] = rep.ok;
+        out["actions_checked"] = rep.actions_checked;
+        py::list issues;
+        for (const auto &iss : rep.issues) {
+            py::dict item;
+            item["category"] = iss.category;
+            item["detail"] = iss.detail;
+            issues.append(item);
+        }
+        out["issues"] = issues;
+        return out;
+    }
+
 private:
     // 戦闘開始判定と合法手キャッシュの更新
     void syncState() {
@@ -786,6 +810,11 @@ static CombatSearchResult searchBattleSnapshotPy(
             snap.relic_ids.push_back(item.cast<std::string>());
         }
     }
+    if (snapDict.contains("relic_counters") && !snapDict["relic_counters"].is_none()) {
+        for (const auto &kv : snapDict["relic_counters"].cast<py::dict>()) {
+            snap.relic_counters[kv.first.cast<std::string>()] = kv.second.cast<int>();
+        }
+    }
     if (snapDict.contains("potion_ids") && !snapDict["potion_ids"].is_none()) {
         for (const auto &item : snapDict["potion_ids"].cast<py::list>()) {
             snap.potion_ids.push_back(item.cast<std::string>());
@@ -810,6 +839,7 @@ static CombatSearchResult searchBattleSnapshotPy(
             sm.is_attacking = getBool(md, "is_attacking", false);
             sm.move_base_damage = getInt(md, "move_base_damage", 0);
             sm.move_hits = getInt(md, "move_hits", 1);
+            sm.intent = getStr(md, "intent", "");
             sm.powers = parsePowers(md, "powers");
             snap.monsters.push_back(std::move(sm));
         }
@@ -916,6 +946,8 @@ PYBIND11_MODULE(spire_core, m) {
         .def("get_legal_actions", &spire::SpireEnv::getLegalActions)
         .def("step", &spire::SpireEnv::step, py::arg("action_index"))
         .def("get_state_dict", &spire::SpireEnv::getStateDict)
+        .def("check_snapshot_parity", &spire::SpireEnv::checkSnapshotParity,
+             py::arg("check_search") = false)
         .def("rollout_random", &spire::SpireEnv::rolloutRandom,
              py::arg("rng_seed") = 42,
              py::arg("max_steps") = 50000);

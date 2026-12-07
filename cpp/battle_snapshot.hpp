@@ -56,6 +56,7 @@ struct SnapshotMonster {
     bool is_attacking = false;
     int move_base_damage = 0;
     int move_hits = 1;
+    std::string intent; // CommunicationMod の intent 文字列 ("ATTACK", "ESCAPE", "DEFEND_BUFF", "UNKNOWN" 等)
     std::vector<SnapshotPower> powers;
 };
 
@@ -76,6 +77,7 @@ struct BattleSnapshotInput {
 
     std::vector<SnapshotPower> player_powers;
     std::vector<std::string> relic_ids;
+    std::unordered_map<std::string, int> relic_counters;
     std::vector<std::string> potion_ids; // 空スロット含む全スロット配列
 
     std::vector<SnapshotCard> hand;
@@ -264,6 +266,10 @@ inline MonsterId resolveMonsterId(const std::string &rawId) {
 
 // プレイヤーのパワー（バフ・デバフ）を BattleContext::player に復元
 inline void applyPlayerPower(Player &p, const std::string &pid, int amt) {
+    auto setVal = [&](PlayerStatus s, int v) {
+        p.statusMap[s] = static_cast<std::int16_t>(v);
+    };
+
     if (pid == "Strength") {
         p.strength = amt;
     } else if (pid == "Dexterity") {
@@ -336,9 +342,16 @@ inline void applyPlayerPower(Player &p, const std::string &pid, int amt) {
         p.setHasStatus<PlayerStatus::LOSE_DEXTERITY>(true);
         p.setStatusValueNoChecks<PlayerStatus::LOSE_DEXTERITY>(amt);
     } else if (pid == "No Draw") {
+        // Player::applyEndOfTurnPowers が statusMap を走査して解除するため必ず格納する
         p.setHasStatus<PlayerStatus::NO_DRAW>(true);
-    } else if (pid == "NoBlockPower") {
+        setVal(PlayerStatus::NO_DRAW, std::max(1, amt));
+    } else if (pid == "NoBlockPower" || pid == "No Block") {
+        // Player::applyAtEndOfRoundPowers が decrementStatus -> statusMap.at() を呼ぶため必ず格納する
         p.setHasStatus<PlayerStatus::NO_BLOCK>(true);
+        setVal(PlayerStatus::NO_BLOCK, std::max(1, amt));
+    } else if (pid == "Entangled") {
+        p.setHasStatus<PlayerStatus::ENTANGLED>(true);
+        setVal(PlayerStatus::ENTANGLED, std::max(1, amt));
     } else if (pid == "Buffer" && amt > 0) {
         p.setHasStatus<PlayerStatus::BUFFER>(true);
         p.setStatusValueNoChecks<PlayerStatus::BUFFER>(amt);
@@ -348,7 +361,7 @@ inline void applyPlayerPower(Player &p, const std::string &pid, int amt) {
     } else if (pid == "Thorns" && amt > 0) {
         p.setHasStatus<PlayerStatus::THORNS>(true);
         p.setStatusValueNoChecks<PlayerStatus::THORNS>(amt);
-    } else if (pid == "Regeneration" && amt > 0) {
+    } else if ((pid == "Regeneration" || pid == "Regen") && amt > 0) {
         p.setHasStatus<PlayerStatus::REGEN>(true);
         p.setStatusValueNoChecks<PlayerStatus::REGEN>(amt);
     } else if (pid == "Energized" && amt > 0) {
@@ -357,100 +370,231 @@ inline void applyPlayerPower(Player &p, const std::string &pid, int amt) {
     } else if (pid == "Next Turn Block" && amt > 0) {
         p.setHasStatus<PlayerStatus::NEXT_TURN_BLOCK>(true);
         p.setStatusValueNoChecks<PlayerStatus::NEXT_TURN_BLOCK>(amt);
-    } else if (pid == "Entangled") {
-        p.setHasStatus<PlayerStatus::ENTANGLED>(true);
+    } else if (pid == "Confusion" || pid == "Confused") {
+        p.setHasStatus<PlayerStatus::CONFUSED>(true);
+    } else if (pid == "Hex") {
+        p.setHasStatus<PlayerStatus::HEX>(true);
+    } else if (pid == "Surrounded") {
+        p.setHasStatus<PlayerStatus::SURROUNDED>(true);
+    } else if (pid == "Pen Nib") {
+        p.setHasStatus<PlayerStatus::PEN_NIB>(true);
+    } else if (pid == "Vigor" && amt > 0) {
+        p.setHasStatus<PlayerStatus::VIGOR>(true);
+        setVal(PlayerStatus::VIGOR, amt);
+    } else if (pid == "Draw Reduction") {
+        p.setHasStatus<PlayerStatus::DRAW_REDUCTION>(true);
+        setVal(PlayerStatus::DRAW_REDUCTION, std::max(1, amt));
+        p.cardDrawPerTurn = static_cast<std::int8_t>(std::max(1, static_cast<int>(p.cardDrawPerTurn) - 1));
+    } else if ((pid == "DuplicationPower" || pid == "Duplication") && amt > 0) {
+        p.setHasStatus<PlayerStatus::DUPLICATION>(true);
+        setVal(PlayerStatus::DUPLICATION, amt);
+    } else if (pid == "Double Damage" && amt > 0) {
+        p.setHasStatus<PlayerStatus::DOUBLE_DAMAGE>(true);
+        setVal(PlayerStatus::DOUBLE_DAMAGE, amt);
+    } else if (pid == "Mayhem" && amt > 0) {
+        p.setHasStatus<PlayerStatus::MAYHEM>(true);
+        setVal(PlayerStatus::MAYHEM, amt);
+    } else if (pid == "Panache" && amt > 0) {
+        p.setHasStatus<PlayerStatus::PANACHE>(true);
+        setVal(PlayerStatus::PANACHE, amt);
+    } else if (pid == "Sadistic" && amt > 0) {
+        p.setHasStatus<PlayerStatus::SADISTIC>(true);
+        setVal(PlayerStatus::SADISTIC, amt);
+    } else if (pid == "Magnetism" && amt > 0) {
+        p.setHasStatus<PlayerStatus::MAGNETISM>(true);
+        setVal(PlayerStatus::MAGNETISM, amt);
+    } else if (pid == "Blur" && amt > 0) {
+        p.setHasStatus<PlayerStatus::BLUR>(true);
+        setVal(PlayerStatus::BLUR, amt);
+    } else if (pid == "Constricted" && amt > 0) {
+        p.setHasStatus<PlayerStatus::CONSTRICTED>(true);
+        setVal(PlayerStatus::CONSTRICTED, amt);
+    } else if ((pid == "Draw Card" || pid == "Draw Card Next Turn") && amt > 0) {
+        p.setHasStatus<PlayerStatus::DRAW_CARD_NEXT_TURN>(true);
+        setVal(PlayerStatus::DRAW_CARD_NEXT_TURN, amt);
+    } else if ((pid == "FreeAttackPower" || pid == "Free Attack Power") && amt > 0) {
+        p.setHasStatus<PlayerStatus::FREE_ATTACK_POWER>(true);
+        setVal(PlayerStatus::FREE_ATTACK_POWER, amt);
+    } else if (pid == "Ritual" && amt > 0) {
+        p.setHasStatus<PlayerStatus::RITUAL>(true);
+        setVal(PlayerStatus::RITUAL, amt);
+    } else if (pid == "Equilibrium" && amt > 0) {
+        p.setHasStatus<PlayerStatus::EQUILIBRIUM>(true);
+        setVal(PlayerStatus::EQUILIBRIUM, amt);
+    } else if (pid == "Fasting" && amt > 0) {
+        p.setHasStatus<PlayerStatus::FASTING>(true);
+        setVal(PlayerStatus::FASTING, amt);
+    } else if (pid == "Bias" && amt > 0) {
+        p.setHasStatus<PlayerStatus::BIAS>(true);
+        setVal(PlayerStatus::BIAS, amt);
+    } else if ((pid == "Wraith Form v2" || pid == "Wraith Form") && amt > 0) {
+        p.setHasStatus<PlayerStatus::WRAITH_FORM>(true);
+        setVal(PlayerStatus::WRAITH_FORM, amt);
+    } else if (pid == "EndTurnDeath" || pid == "Blasphemer") {
+        p.setHasStatus<PlayerStatus::BLASPHEMER>(true);
+        setVal(PlayerStatus::BLASPHEMER, std::max(1, amt));
+    } else if (pid == "Berserk" && amt > 0) {
+        p.energyPerTurn = static_cast<std::int8_t>(p.energyPerTurn + amt);
     }
 }
 
-// モンスターのパワーを復元（STRENGTH 以外は必ず statusBits も立てる）
+// モンスターのパワーを復元（全ステータスで setHasStatus + setStatus を統一使用し格納先ミスを防ぐ）
 inline void applyMonsterPower(Monster &m, const std::string &pid, int amt) {
     if (pid == "Strength") {
         m.strength = amt;
     } else if (pid == "Vulnerable" && amt > 0) {
         m.setHasStatus<MonsterStatus::VULNERABLE>(true);
-        m.vulnerable = amt;
+        m.setStatus<MonsterStatus::VULNERABLE>(amt);
     } else if ((pid == "Weakened" || pid == "Weak") && amt > 0) {
         m.setHasStatus<MonsterStatus::WEAK>(true);
-        m.weak = amt;
+        m.setStatus<MonsterStatus::WEAK>(amt);
     } else if (pid == "Artifact" && amt > 0) {
         m.setHasStatus<MonsterStatus::ARTIFACT>(true);
-        m.artifact = static_cast<std::int8_t>(amt);
+        m.setStatus<MonsterStatus::ARTIFACT>(amt);
     } else if (pid == "Metallicize" && amt > 0) {
         m.setHasStatus<MonsterStatus::METALLICIZE>(true);
-        m.metallicize = static_cast<std::int8_t>(amt);
+        m.setStatus<MonsterStatus::METALLICIZE>(amt);
     } else if (pid == "Plated Armor" && amt > 0) {
         m.setHasStatus<MonsterStatus::PLATED_ARMOR>(true);
-        m.platedArmor = static_cast<std::int8_t>(amt);
+        m.setStatus<MonsterStatus::PLATED_ARMOR>(amt);
     } else if (pid == "Poison" && amt > 0) {
         m.setHasStatus<MonsterStatus::POISON>(true);
-        m.poison = static_cast<std::int8_t>(amt);
+        m.setStatus<MonsterStatus::POISON>(amt);
+    } else if ((pid == "Regenerate" || pid == "Regen") && amt > 0) {
+        m.setHasStatus<MonsterStatus::REGEN>(true);
+        m.setStatus<MonsterStatus::REGEN>(amt);
+    } else if (pid == "Shackled" && amt > 0) {
+        m.setHasStatus<MonsterStatus::SHACKLED>(true);
+        m.setStatus<MonsterStatus::SHACKLED>(amt);
+    } else if (pid == "Angry") {
+        m.setHasStatus<MonsterStatus::ANGRY>(true);
+        m.setStatus<MonsterStatus::ANGRY>(amt);
     } else if (pid == "Anger" || pid == "Enrage") {
         m.setHasStatus<MonsterStatus::ENRAGE>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::ENRAGE>(amt);
     } else if (pid == "Ritual") {
         m.setHasStatus<MonsterStatus::RITUAL>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::RITUAL>(amt);
     } else if (pid == "Thorns") {
         m.setHasStatus<MonsterStatus::THORNS>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::THORNS>(amt);
     } else if (pid == "Curl Up") {
         m.setHasStatus<MonsterStatus::CURL_UP>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::CURL_UP>(amt);
     } else if (pid == "Mode Shift") {
         m.setHasStatus<MonsterStatus::MODE_SHIFT>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::MODE_SHIFT>(amt);
         m.miscInfo = amt;
     } else if (pid == "Spore Cloud") {
         m.setHasStatus<MonsterStatus::SPORE_CLOUD>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::SPORE_CLOUD>(amt);
     } else if (pid == "Barricade") {
         m.setHasStatus<MonsterStatus::BARRICADE>(true);
     } else if (pid == "Malleable") {
         m.setHasStatus<MonsterStatus::MALLEABLE>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::MALLEABLE>(amt);
     } else if (pid == "Sharp Hide") {
         m.setHasStatus<MonsterStatus::SHARP_HIDE>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::SHARP_HIDE>(amt);
     } else if (pid == "BeatOfDeath") {
         m.setHasStatus<MonsterStatus::BEAT_OF_DEATH>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::BEAT_OF_DEATH>(amt);
     } else if (pid == "Invincible") {
         m.setHasStatus<MonsterStatus::INVINCIBLE>(true);
-        m.uniquePower1 = static_cast<std::int16_t>(amt);
+        m.setStatus<MonsterStatus::INVINCIBLE>(amt);
     } else if (pid == "Minion") {
         m.setHasStatus<MonsterStatus::MINION>(true);
     } else if (pid == "Flight") {
         m.setHasStatus<MonsterStatus::FLIGHT>(true);
-        m.uniquePower0 = amt;
+        m.setStatus<MonsterStatus::FLIGHT>(amt);
+    } else if (pid == "Painful Stabs") {
+        m.setHasStatus<MonsterStatus::PAINFUL_STABS>(true);
+    } else if (pid == "Time Warp") {
+        m.setHasStatus<MonsterStatus::TIME_WARP>(true);
+        m.setStatus<MonsterStatus::TIME_WARP>(amt);
+    } else if (pid == "Thievery") {
+        m.setHasStatus<MonsterStatus::THIEVERY>(true);
+        m.setStatus<MonsterStatus::THIEVERY>(amt);
+    } else if (pid == "Slow") {
+        m.setHasStatus<MonsterStatus::SLOW>(true);
+        m.setStatus<MonsterStatus::SLOW>(amt);
+    } else if (pid == "Generic Strength Up") {
+        m.setHasStatus<MonsterStatus::GENERIC_STRENGTH_UP>(true);
+        m.setStatus<MonsterStatus::GENERIC_STRENGTH_UP>(amt);
+    } else if (pid == "Life Link" || pid == "Regrow") {
+        m.setHasStatus<MonsterStatus::REGROW>(true);
+    } else if (pid == "Asleep") {
+        m.setHasStatus<MonsterStatus::ASLEEP>(true);
+    } else if (pid == "Curiosity") {
+        m.setHasStatus<MonsterStatus::CURIOSITY>(true);
+        m.setStatus<MonsterStatus::CURIOSITY>(amt);
+    } else if (pid == "Fading") {
+        m.setHasStatus<MonsterStatus::FADING>(true);
+        m.setStatus<MonsterStatus::FADING>(amt);
+    } else if (pid == "Intangible") {
+        m.setHasStatus<MonsterStatus::INTANGIBLE>(true);
+        m.setStatus<MonsterStatus::INTANGIBLE>(amt);
+    } else if (pid == "Compulsive" || pid == "Reactive") {
+        m.setHasStatus<MonsterStatus::REACTIVE>(true);
+        m.setStatus<MonsterStatus::REACTIVE>(amt);
+    } else if (pid == "Shifting") {
+        m.setHasStatus<MonsterStatus::SHIFTING>(true);
+    } else if (pid == "Stasis") {
+        // stasisCards に実カードが入っていない状態で MS::STASIS を立てると撃破時 assert で落ちるため
+        // 使用済みフラグ(miscInfo=1)のみ立てて安全にスキップする
+        m.miscInfo = 1;
+    } else if (pid == "BlockReturnPower" || pid == "Block Return") {
+        m.setHasStatus<MonsterStatus::BLOCK_RETURN>(true);
+        m.setStatus<MonsterStatus::BLOCK_RETURN>(amt);
+    } else if (pid == "Choked") {
+        m.setHasStatus<MonsterStatus::CHOKED>(true);
+        m.setStatus<MonsterStatus::CHOKED>(amt);
+    } else if (pid == "CorpseExplosionPower" || pid == "Corpse Explosion") {
+        m.setHasStatus<MonsterStatus::CORPSE_EXPLOSION>(true);
+        m.setStatus<MonsterStatus::CORPSE_EXPLOSION>(amt);
+    } else if (pid == "Lockon" || pid == "Lock On") {
+        m.setHasStatus<MonsterStatus::LOCK_ON>(true);
+        m.setStatus<MonsterStatus::LOCK_ON>(amt);
+    } else if (pid == "PathToVictoryPower" || pid == "Mark") {
+        m.setHasStatus<MonsterStatus::MARK>(true);
+        m.setStatus<MonsterStatus::MARK>(amt);
     }
 }
 
-// モンスターの今ターン意図（is_attacking / base_damage / hits）に最も一致する MonsterMoveId を特定する
+// モンスターの今ターン意図（is_attacking / base_damage / hits / intent）に最も一致する MonsterMoveId を特定する
 inline MonsterMoveId matchMonsterMove(
     const BattleContext &bc,
     Monster &m,
     bool isAttacking,
     int targetBaseDamage,
-    int targetHits
+    int targetHits,
+    const std::string &intent = ""
 ) {
-    // 敵ごとの miscInfo 補正（Louse の噛みつき基礎値、Book of Stabbing の連続回数、Hexaghost Divider）
+    // 敵ごとの miscInfo 補正（Louse / Book of Stabbing / Hexaghost / Darkling）
     if ((m.id == MonsterId::RED_LOUSE || m.id == MonsterId::GREEN_LOUSE) && isAttacking && targetBaseDamage > 0) {
         m.miscInfo = targetBaseDamage;
     } else if (m.id == MonsterId::BOOK_OF_STABBING && isAttacking && targetHits > 1) {
         m.miscInfo = targetHits;
     } else if (m.id == MonsterId::HEXAGHOST && isAttacking && targetHits == 6 && targetBaseDamage > 0) {
         m.miscInfo = targetBaseDamage;
+    } else if (m.id == MonsterId::DARKLING && isAttacking && targetHits == 1 && targetBaseDamage > 0) {
+        // DARKLING_NIP は miscInfo + (asc2 ? 2 : 0) でダメージ計算される
+        m.miscInfo = std::max(1, targetBaseDamage - (bc.ascension >= 2 ? 2 : 0));
     }
 
     const std::string prefix = std::string(monsterIdStrings[static_cast<int>(m.id)]) + "_";
     constexpr int kMoveCount = static_cast<int>(MonsterMoveId::WRITHING_MASS_STRONG_STRIKE) + 1;
 
+    auto containsStr = [](const std::string &hay, const char *needle) {
+        return hay.find(needle) != std::string::npos;
+    };
+
     MonsterMoveId bestMove = MonsterMoveId::INVALID;
     int bestPenalty = 1'000'000;
 
     for (int mv = 2; mv < kMoveCount; ++mv) {
-        const char *mName = monsterMoveStrings[mv];
-        if (std::string(mName).rfind(prefix, 0) != 0) {
+        const std::string mName = monsterMoveStrings[mv];
+        if (mName.rfind(prefix, 0) != 0) {
             continue;
         }
         const auto moveId = static_cast<MonsterMoveId>(mv);
@@ -467,6 +611,50 @@ inline MonsterMoveId matchMonsterMove(
             penalty += std::abs(dmgInfo.damage - targetBaseDamage) * 10;
             penalty += std::abs(dmgInfo.attackCount - std::max(1, targetHits)) * 25;
         }
+
+        // intent ヒントで非攻撃ムーブ（逃走・分裂・睡眠・スタン・防御バフ等）を精密に識別
+        if (!intent.empty() && !isAttacking) {
+            const bool isEscapeMove = containsStr(mName, "ESCAPE");
+            const bool isSplitMove = containsStr(mName, "SPLIT");
+            const bool isSleepMove = containsStr(mName, "SLEEP");
+            const bool isStunMove = containsStr(mName, "STUNNED") || containsStr(mName, "ROLL_UP");
+            const bool isDefendMove =
+                containsStr(mName, "DEFEND") || containsStr(mName, "SMOKE_BOMB") ||
+                containsStr(mName, "INFLAME") || containsStr(mName, "HARDEN") ||
+                containsStr(mName, "PROTECT") || containsStr(mName, "FORTIFY") ||
+                containsStr(mName, "BELLOW") || containsStr(mName, "BLOCK") ||
+                containsStr(mName, "DEFENSIVE_STANCE") || containsStr(mName, "CURL") ||
+                containsStr(mName, "ENCIRCLE") || containsStr(mName, "BOOST");
+
+            if (intent == "ESCAPE") {
+                penalty += isEscapeMove ? 0 : 500;
+            } else if (isEscapeMove) {
+                penalty += 500;
+            }
+
+            if (intent == "UNKNOWN") {
+                if (isSplitMove) penalty -= 200;
+            } else if (isSplitMove) {
+                penalty += 500;
+            }
+
+            if (intent == "SLEEP") {
+                penalty += isSleepMove ? 0 : 500;
+            } else if (isSleepMove) {
+                penalty += 400;
+            }
+
+            if (intent == "STUN") {
+                penalty += isStunMove ? 0 : 500;
+            }
+
+            if (containsStr(intent, "DEFEND")) {
+                penalty += isDefendMove ? 0 : 200;
+            } else if (isDefendMove && (intent == "BUFF" || intent == "DEBUFF" || intent == "STRONG_DEBUFF")) {
+                penalty += 150;
+            }
+        }
+
         if (penalty < bestPenalty) {
             bestPenalty = penalty;
             bestMove = moveId;
@@ -532,9 +720,10 @@ inline bool buildBattleContextFromSnapshot(
     bc.player.cardDrawPerTurn = 5;
     bc.player.block = snap.block;
 
-    // レリック設定
+    // レリック設定＆毎ターンエナジー・ドロー枚数の自動補正
     bc.player.relicBits0 = 0;
     bc.player.relicBits1 = 0;
+    int bonusEnergyPerTurn = 0;
     for (const auto &ridStr : snap.relic_ids) {
         const RelicId r = resolveRelicId(ridStr);
         if (r == RelicId::INVALID) {
@@ -546,12 +735,69 @@ inline bool buildBattleContextFromSnapshot(
         } else if (ri >= 64 && ri < 128) {
             bc.player.relicBits1 |= (1ULL << (ri - 64));
         }
-        if (r == RelicId::SNECKO_EYE) {
-            bc.player.cardDrawPerTurn += 2;
+        switch (r) {
+            case RelicId::SNECKO_EYE:
+                bc.player.cardDrawPerTurn += 2;
+                break;
+            case RelicId::RING_OF_THE_SERPENT:
+                bc.player.cardDrawPerTurn += 1;
+                break;
+            case RelicId::PHILOSOPHERS_STONE:
+            case RelicId::RUNIC_DOME:
+            case RelicId::SOZU:
+            case RelicId::VELVET_CHOKER:
+            case RelicId::BUSTED_CROWN:
+            case RelicId::COFFEE_DRIPPER:
+            case RelicId::CURSED_KEY:
+            case RelicId::FUSION_HAMMER:
+            case RelicId::ECTOPLASM:
+            case RelicId::MARK_OF_PAIN:
+                ++bonusEnergyPerTurn;
+                break;
+            case RelicId::SLAVERS_COLLAR:
+                if (snap.is_elite || snap.is_boss || snap.is_heart) {
+                    ++bonusEnergyPerTurn;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    bc.player.energyPerTurn = static_cast<std::int8_t>(std::max(1, snap.energy_per_turn + bonusEnergyPerTurn));
+
+    // レリックカウンター復元（Pen Nib / Nunchaku / Sundial / Happy Flower / Incense Burner / Ink Bottle）
+    for (const auto &kv : snap.relic_counters) {
+        const RelicId r = resolveRelicId(kv.first);
+        const int cnt = kv.second;
+        if (cnt < 0) continue;
+        switch (r) {
+            case RelicId::HAPPY_FLOWER:
+                bc.player.happyFlowerCounter = static_cast<std::int8_t>(cnt);
+                break;
+            case RelicId::INCENSE_BURNER:
+                bc.player.incenseBurnerCounter = static_cast<std::int8_t>(cnt);
+                break;
+            case RelicId::INK_BOTTLE:
+                bc.player.inkBottleCounter = static_cast<std::int8_t>(cnt);
+                break;
+            case RelicId::INSERTER:
+                bc.player.inserterCounter = static_cast<std::int8_t>(cnt);
+                break;
+            case RelicId::NUNCHAKU:
+                bc.player.nunchakuCounter = static_cast<std::int8_t>(cnt);
+                break;
+            case RelicId::PEN_NIB:
+                bc.player.penNibCounter = static_cast<std::int8_t>(cnt);
+                break;
+            case RelicId::SUNDIAL:
+                bc.player.sundialCounter = static_cast<std::int8_t>(cnt);
+                break;
+            default:
+                break;
         }
     }
 
-    // プレイヤーのパワー復元
+    // プレイヤーのパワー復元（cardDrawPerTurn / energyPerTurn 補正もここで反映）
     for (const auto &pw : snap.player_powers) {
         applyPlayerPower(bc.player, pw.id, pw.amount);
     }
@@ -604,17 +850,34 @@ inline bool buildBattleContextFromSnapshot(
         m.halfDead = sm.half_dead;
 
         for (const auto &pw : sm.powers) {
-            applyMonsterPower(m, pw.id, pw.amount);
+            if (pw.id == "BackAttack" && bc.monsters.monsterCount == 2) {
+                // 背後を取っている敵の反対側を正面対象に設定（Act 4 矛と盾）
+                bc.player.lastTargetedMonster = static_cast<std::int8_t>(1 - i);
+            } else {
+                applyMonsterPower(m, pw.id, pw.amount);
+            }
+        }
+
+        // ミニオンリーダー属性の自動復元（ボス/リーダー撃破時の即勝利判定に必須）
+        if (m.id == MonsterId::GREMLIN_LEADER ||
+            m.id == MonsterId::BRONZE_AUTOMATON ||
+            m.id == MonsterId::REPTOMANCER ||
+            m.id == MonsterId::THE_COLLECTOR ||
+            (m.id == MonsterId::AWAKENED_ONE && !m.hasStatus<MonsterStatus::CURIOSITY>())) {
+            m.setHasStatus<MonsterStatus::MINION_LEADER>(true);
         }
 
         if (sm.alive && !sm.half_dead) {
             ++bc.monsters.monstersAlive;
             const MonsterMoveId mv = matchMonsterMove(
-                bc, m, sm.is_attacking, sm.move_base_damage, sm.move_hits
+                bc, m, sm.is_attacking, sm.move_base_damage, sm.move_hits, sm.intent
             );
             if (mv != MonsterMoveId::INVALID) {
                 m.moveHistory[0] = mv;
             }
+        } else if (m.id == MonsterId::DARKLING && sm.half_dead) {
+            // halfDead の Darkling に有効な復活待機ムーブを設定（INVALID 警告回避）
+            m.moveHistory[0] = MonsterMoveId::DARKLING_REINCARNATE;
         }
     }
 

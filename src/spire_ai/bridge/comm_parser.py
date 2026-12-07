@@ -653,11 +653,24 @@ def build_battle_snapshot(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "is_attacking": is_attacking and base_dmg > 0,
                 "move_base_damage": base_dmg,
                 "move_hits": hits,
+                "intent": intent,
                 "powers": _conv_powers(m.get("powers")),
             }
         )
 
-    relic_ids = [str(r.get("id", r.get("name", ""))) for r in (gs.get("relics") or [])]
+    relic_ids: list[str] = []
+    relic_counters: dict[str, int] = {}
+    for r in (gs.get("relics") or []):
+        rid = str(r.get("id", r.get("name", "")))
+        relic_ids.append(rid)
+        cnt = r.get("counter")
+        if cnt is not None:
+            try:
+                cnt_i = int(cnt)
+                if cnt_i >= 0:
+                    relic_counters[rid] = cnt_i
+            except (TypeError, ValueError):
+                pass
     potion_ids = [str(p.get("id", "Potion Slot")) for p in (gs.get("potions") or [])]
 
     return {
@@ -675,6 +688,7 @@ def build_battle_snapshot(msg: dict[str, Any]) -> dict[str, Any] | None:
         "block": int(player.get("block", 0)),
         "player_powers": _conv_powers(player.get("powers")),
         "relic_ids": relic_ids,
+        "relic_counters": relic_counters,
         "potion_ids": potion_ids,
         "hand": _conv_cards(combat.get("hand")),
         "draw_pile": _conv_cards(combat.get("draw_pile")),
