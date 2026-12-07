@@ -30,13 +30,18 @@ class CommSharedState:
         self.history: list[dict[str, Any]] = []
         self._pending_command: str | None = None
         self._cmd_event = threading.Event()
+        self._state_version: int = 0
+        self._sent_state_version: int = -1
 
     def update_advice(self, advice: OracleAdvice) -> None:
         with self._lock:
             self.latest_advice = advice
+            self._state_version += 1
 
     def record_sent_command(self, cmd: str, advice: OracleAdvice | None) -> None:
         with self._lock:
+            if cmd != "STATE":
+                self._sent_state_version = self._state_version
             self.history.append(
                 {
                     "step": len(self.history),
@@ -49,13 +54,22 @@ class CommSharedState:
     def set_autoplay(self, enabled: bool) -> None:
         with self._lock:
             self.autoplay = enabled
-            if enabled and self.latest_advice and self.latest_advice.best_command:
+            if (
+                enabled
+                and self.latest_advice
+                and self.latest_advice.best_command
+                and self._sent_state_version != self._state_version
+            ):
                 self._pending_command = self.latest_advice.best_command
+                self._sent_state_version = self._state_version
                 self._cmd_event.set()
 
     def request_command(self, action_index: int | None = None) -> str | None:
         with self._lock:
             if not self.latest_advice:
+                return None
+            # 同一盤面に対して既に送信済みなら、次の状態更新が返るまで二重送信をブロック
+            if self._sent_state_version == self._state_version:
                 return None
             cmd = self.latest_advice.best_command
             if action_index is not None:
@@ -65,6 +79,7 @@ class CommSharedState:
                         break
             if cmd:
                 self._pending_command = cmd
+                self._sent_state_version = self._state_version
                 self._cmd_event.set()
             return cmd
 

@@ -699,6 +699,14 @@ def test_live_sim_and_comm_web_router_endpoints() -> None:
     assert json.loads(auto_raw.decode("utf-8"))["meta"]["autoplay"] is True
     assert comm_state.pop_pending_command(timeout=0.1) == "CHOOSE 0"
 
+    # 同一盤面への連打（二重送信）がガードされ、STATE 再取得や次盤面更新後は再び送信できること
+    assert comm_state.request_command() is None
+    comm_state.request_raw_command("STATE")
+    assert comm_state.pop_pending_command(timeout=0.1) == "STATE"
+    comm_state.update_advice(advisor.advise(SAMPLE_COMM_REWARD))
+    assert comm_state.request_command() == "CHOOSE 0"
+    assert comm_state.pop_pending_command(timeout=0.1) == "CHOOSE 0"
+
 
 def test_comm_trace_logger_and_analyzer(tmp_path) -> None:
     """実機 JSON トレース記録器と自動診断・リプレイ解析スクリプトが一貫動作すること。"""

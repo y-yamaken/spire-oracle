@@ -149,6 +149,7 @@ def run_comm_mode(args: argparse.Namespace) -> None:
         t_sender.start()
 
         msg_count = 0
+        consecutive_comm_errors = 0
         for raw_line in sys.stdin.buffer:
             line = _decode_comm_line(raw_line)
             if not line:
@@ -161,6 +162,29 @@ def run_comm_mode(args: argparse.Namespace) -> None:
                 continue
 
             msg_count += 1
+
+            # CommunicationMod のコマンド拒否エラー応答（game_state なし）は MAIN_MENU で上書きせず STATE で再同期する
+            if msg.get("error") and not msg.get("game_state"):
+                err_str = str(msg.get("error"))
+                logger.warning("CommunicationMod エラー応答: %s", err_str)
+                sent_resync: str | None = None
+                if msg.get("ready_for_command", False) and consecutive_comm_errors < 2:
+                    consecutive_comm_errors += 1
+                    sent_resync = "STATE"
+                    send_comm_line("STATE")
+                    logger.info("エラー復帰のため STATE を自動送信しました (%d/2)", consecutive_comm_errors)
+                trace_logger.record_state(
+                    msg_num=msg_count,
+                    raw_msg=msg,
+                    advice=shared.latest_advice,
+                    elapsed_ms=0.0,
+                    sent_command=sent_resync,
+                    send_source="error_resync" if sent_resync else None,
+                    error=err_str,
+                )
+                continue
+
+            consecutive_comm_errors = 0
             t0 = time.perf_counter()
             try:
                 advice = advisor.advise(msg)
