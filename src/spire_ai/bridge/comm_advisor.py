@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 import logging
+import re
 from typing import Any
 
 from spire_ai import spire_core
@@ -88,6 +89,7 @@ class CommAdvisor:
         self._skipped_card_reward_floor: int | None = None
         self._visited_shop_floor: int | None = None
         self._search_step_counter: int = 0
+        self._match_last_picked_name: str | None = None
         self.last_fallback_reason: str | None = None
 
     def advise(self, comm_msg: dict[str, Any]) -> OracleAdvice:
@@ -303,6 +305,127 @@ class CommAdvisor:
 
         return None
 
+    def _rank_match_and_keep(
+        self,
+        state: dict[str, Any],
+        comm_actions: list[CommAction],
+    ) -> list[AdviceCandidate] | None:
+        """神経衰弱イベント（Match and Keep!）の最適ソルバー。
+
+        未公開カード（card0..card11）を優先的にめくって情報収集し、
+        強カードの既知ペアは確定獲得、呪い・不要カードは既知の別札で回避する。
+        """
+        if str(state.get("raw_screen_type", "")).upper() != "EVENT":
+            self._match_last_picked_name = None
+            return None
+
+        event_id = str(state.get("event_id", ""))
+        raw_choices = [str(a.meta.get("raw_choice", "")).strip() for a in comm_actions]
+        has_card_slots = any(re.fullmatch(r"card\d+", ch.lower()) for ch in raw_choices)
+        if "Match and Keep" not in event_id and not has_card_slots:
+            self._match_last_picked_name = None
+            return None
+
+        # 開始前（「続行」「プレイ」）や終了（「立ち去る」）はそのまま先頭選択＋記憶リセット
+        if len(comm_actions) <= 2 and not has_card_slots:
+            self._match_last_picked_name = None
+            return None
+
+        curses = {
+            "ascender's bane", "clumsy", "decay", "doubt", "injury",
+            "normality", "pain", "parasite", "regret", "shame", "writhe", "curse of the bell",
+        }
+
+        def _is_unknown(name: str) -> bool:
+            return bool(re.fullmatch(r"card\d+", name.lower()))
+
+        def _want_card(name: str) -> tuple[bool, float]:
+            low = name.lower().rstrip("+").strip()
+            if low in curses:
+                return False, -100.0
+            sc, _ = score_card_for_deck(name.title(), name.endswith("+"), state)
+            return sc >= 58.0, float(sc)
+
+        # 既知カードの出現位置を集計
+        known_positions: dict[str, list[int]] = {}
+        unknown_indices: list[int] = []
+        for i, ch in enumerate(raw_choices):
+            if _is_unknown(ch):
+                unknown_indices.append(i)
+            else:
+                known_positions.setdefault(ch.lower(), []).append(i)
+
+        is_second_pick = (len(comm_actions) % 2 == 1)
+        scored: list[tuple[float, CommAction, str]] = []
+
+        if not is_second_pick:
+            # --- 1枚目選択 ---
+            # 既知ペアのうち欲しい強カードがあれば最優先でその1枚目を選ぶ
+            best_pair_idx: dict[int, tuple[float, str]] = {}
+            for cname, idxs in known_positions.items():
+                if len(idxs) >= 2:
+                    want, csc = _want_card(cname)
+                    if want:
+                        best_pair_idx[idxs[0]] = (200.0 + csc, f"神経衰弱: 既知の強カードペア ({cname}) を確定獲得へ")
+
+            for i, a in enumerate(comm_actions):
+                ch = raw_choices[i]
+                if i in best_pair_idx:
+                    sc, rsn = best_pair_idx[i]
+                elif _is_unknown(ch):
+                    sc = 120.0 - i * 0.1
+                    rsn = "神経衰弱: 未公開カードをめくって情報収集"
+                else:
+                    want, csc = _want_card(ch)
+                    sc = (40.0 + csc * 0.2) if want else 5.0
+                    rsn = "神経衰弱: 既知カード（未公開を優先）"
+                scored.append((sc, a, rsn))
+        else:
+            # --- 2枚目選択 ---
+            first = (self._match_last_picked_name or "").lower()
+            first_want, first_sc = _want_card(first) if first else (False, 0.0)
+            for i, a in enumerate(comm_actions):
+                ch = raw_choices[i]
+                low = ch.lower()
+                if first and low == first:
+                    if first_want:
+                        sc = 300.0 + first_sc
+                        rsn = f"神経衰弱: ペア一致で {ch} を確定獲得！"
+                    else:
+                        sc = -100.0
+                        rsn = f"神経衰弱: 不要/呪いカード ({ch}) のペア成立を回避"
+                elif first and not first_want and not _is_unknown(ch):
+                    # 1枚目が不要・呪いなら既知の別札を踏んで安全にハズす
+                    sc = 180.0 - i * 0.1
+                    rsn = f"神経衰弱: 既知の別札 ({ch}) で不要ペアを回避"
+                elif _is_unknown(ch):
+                    sc = 120.0 - i * 0.1
+                    rsn = "神経衰弱: 未公開カードをめくって探索"
+                else:
+                    sc = 30.0 - i * 0.1
+                    rsn = f"神経衰弱: 既知のハズレ札 ({ch})"
+                scored.append((sc, a, rsn))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top_act = scored[0][1]
+        top_raw = str(top_act.meta.get("raw_choice", "")).strip()
+        if not is_second_pick:
+            self._match_last_picked_name = None if _is_unknown(top_raw) else top_raw
+        else:
+            self._match_last_picked_name = None
+
+        return [
+            AdviceCandidate(
+                rank=rank,
+                action_index=a.index,
+                command=a.command,
+                label=a.label,
+                score=round(sc, 2),
+                reason=rsn,
+            )
+            for rank, (sc, a, rsn) in enumerate(scored[:8], start=1)
+        ]
+
     def _rank_macro_actions(
         self,
         state: dict[str, Any],
@@ -311,6 +434,10 @@ class CommAdvisor:
     ) -> list[AdviceCandidate]:
         if not comm_actions:
             return []
+
+        match_cands = self._rank_match_and_keep(state, comm_actions)
+        if match_cands is not None:
+            return match_cands
 
         legal = [
             LegalAction(

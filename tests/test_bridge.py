@@ -902,3 +902,112 @@ def test_comm_vocab_ids_match_simulator_and_full_afterstate_nn() -> None:
     adv_cg = advisor.advise(combat_grid_msg)
     assert adv_cg.best_command == "CHOOSE 1"  # 火傷ではなく大虐殺を山札トップへ
     assert "COMBAT_PICK" in adv_cg.candidates[0].reason
+
+
+def test_reptomancer_slime_split_and_match_and_keep() -> None:
+    """Reptomancer即死・スライム5枠目分裂例外・神経衰弱イベントの回帰テスト。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=1)
+
+    # 1. A20 Reptomancer 戦（実ゲームの [0]=Reptomancer, [1]=Dagger, [2]=Dagger 配置で召喚先読みしても落ちず逆変換も正確）
+    repto_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 3,
+            "floor": 46,
+            "ascension_level": 20,
+            "current_hp": 71,
+            "max_hp": 75,
+            "gold": 134,
+            "room_type": "MonsterRoomElite",
+            "screen_type": "NONE",
+            "keys": {},
+            "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [],
+            "combat_state": {
+                "turn": 1,
+                "player": {"current_hp": 71, "max_hp": 75, "energy": 3, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Bash", "name": "強打", "upgrades": 0, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                ],
+                "draw_pile": [{"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1}],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "Reptomancer", "name": "レプトマンサー", "current_hp": 190, "max_hp": 190,
+                        "block": 0, "is_gone": False, "half_dead": False,
+                        "intent": "UNKNOWN", "move_base_damage": -1, "move_hits": 1, "powers": [],
+                    },
+                    {
+                        "id": "Dagger", "name": "ダガー", "current_hp": 22, "max_hp": 22,
+                        "block": 0, "is_gone": False, "half_dead": False,
+                        "intent": "ATTACK_DEBUFF", "move_base_damage": 9, "move_adjusted_damage": 9, "move_hits": 1,
+                        "powers": [{"id": "Minion", "amount": 1}],
+                    },
+                    {
+                        "id": "Dagger", "name": "ダガー", "current_hp": 5, "max_hp": 22,
+                        "block": 0, "is_gone": False, "half_dead": False,
+                        "intent": "ATTACK_DEBUFF", "move_base_damage": 9, "move_adjusted_damage": 9, "move_hits": 1,
+                        "powers": [{"id": "Minion", "amount": 1}],
+                    },
+                ],
+            },
+        },
+    }
+    adv_repto = advisor.advise(repto_msg)
+    assert "[C++先読み" in adv_repto.candidates[0].reason
+    # ターゲット番号は実ゲーム配列の 0..2 に収まっていること
+    for c in adv_repto.candidates:
+        if c.command.startswith("PLAY ") and len(c.command.split()) == 3:
+            assert int(c.command.split()[2]) in (0, 1, 2)
+
+    # 2. スライムボス戦 5 スロット目 (idx=4) の AcidSlime_L が分裂しても bitset 例外にならないこと
+    slime5_msg = json.loads(json.dumps(repto_msg))
+    slime5_msg["game_state"]["floor"] = 16
+    slime5_msg["game_state"]["room_type"] = "MonsterRoomBoss"
+    slime5_msg["game_state"]["combat_state"]["monsters"] = [
+        {"id": "SpikeSlime_M", "name": "SpikeSlime_M", "current_hp": 27, "max_hp": 32, "block": 0, "is_gone": False, "half_dead": False, "intent": "DEBUFF", "move_base_damage": -1, "move_hits": 1, "powers": []},
+        {"id": "SpikeSlime_L", "name": "SpikeSlime_L", "current_hp": 0, "max_hp": 70, "block": 0, "is_gone": True, "half_dead": False, "intent": "DEBUFF", "move_base_damage": -1, "move_hits": 1, "powers": []},
+        {"id": "SpikeSlime_M", "name": "SpikeSlime_M", "current_hp": 27, "max_hp": 32, "block": 0, "is_gone": False, "half_dead": False, "intent": "DEBUFF", "move_base_damage": -1, "move_hits": 1, "powers": []},
+        {"id": "SlimeBoss", "name": "SlimeBoss", "current_hp": 0, "max_hp": 150, "block": 0, "is_gone": True, "half_dead": False, "intent": "UNKNOWN", "move_base_damage": -1, "move_hits": 1, "powers": []},
+        {"id": "AcidSlime_L", "name": "AcidSlime_L", "current_hp": 35, "max_hp": 70, "block": 0, "is_gone": False, "half_dead": False, "intent": "UNKNOWN", "move_base_damage": -1, "move_hits": 1, "powers": [{"id": "Split", "amount": -1}]},
+    ]
+    adv_slime = advisor.advise(slime5_msg)
+    assert "[C++先読み" in adv_slime.candidates[0].reason
+    assert advisor.last_fallback_reason is None
+
+    # 3. 神経衰弱 (Match and Keep!) 最適ソルバー検証
+    def _mk_msg(choices: list[str]) -> dict:
+        return {
+            "in_game": True,
+            "ready_for_command": True,
+            "available_commands": ["choose"],
+            "game_state": {
+                "act": 3, "floor": 36, "ascension_level": 20,
+                "current_hp": 53, "max_hp": 75, "gold": 100,
+                "room_type": "EventRoom", "screen_type": "EVENT",
+                "choice_list": choices,
+                "screen_state": {"event_id": "Match and Keep!"},
+                "keys": {}, "deck": [], "relics": [], "potions": [],
+            },
+        }
+
+    # 既知ハズレ札 (barricade, bash) がある状態で1枚目は未公開 card2 を選ぶ
+    adv_m1 = advisor.advise(_mk_msg(["barricade", "bash", "card2", "card3", "card4", "card5"]))
+    assert adv_m1.best_command == "CHOOSE 2"
+
+    # 既知の強カードペア (shrug it off × 2) が揃ったら、1枚目 -> 2枚目で確定獲得
+    adv_m2 = advisor.advise(_mk_msg(["bash", "shrug it off", "card2", "shrug it off", "card4", "card5"]))
+    assert adv_m2.best_command == "CHOOSE 1"
+    # 2枚目選択（index 1 が消えて index 2 がもう片方の shrug it off）
+    adv_m3 = advisor.advise(_mk_msg(["bash", "card2", "shrug it off", "card4", "card5"]))
+    assert adv_m3.best_command == "CHOOSE 2"
+
+    # 呪いペア (pain × 2) は絶対に踏まず未公開 card2 を選ぶ
+    adv_m4 = advisor.advise(_mk_msg(["pain", "pain", "card2", "card3", "card4", "card5"]))
+    assert adv_m4.best_command == "CHOOSE 2"

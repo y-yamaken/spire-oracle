@@ -360,6 +360,7 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         "in_battle": in_battle,
         "screen_state": mapped_screen,
         "raw_screen_type": screen_type,
+        "event_id": str(screen_state_obj.get("event_id", "")) if screen_type == "EVENT" else "",
         "act": int(gs.get("act", 1)),
         "floor_num": int(gs.get("floor", 0)),
         "ascension": int(gs.get("ascension_level", 0)),

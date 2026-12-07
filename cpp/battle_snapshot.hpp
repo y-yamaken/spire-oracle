@@ -666,6 +666,22 @@ inline MonsterMoveId matchMonsterMove(
             } else if (isDefendMove && (intent == "BUFF" || intent == "DEBUFF" || intent == "STRONG_DEBUFF")) {
                 penalty += 150;
             }
+
+            // 召喚系ムーブの空きスロット不足による sts_lightspeed 側 assert(false) を防止
+            if (moveId == MonsterMoveId::REPTOMANCER_SUMMON) {
+                const int need = (bc.ascension >= 18) ? 2 : 1;
+                if (5 - bc.monsters.monstersAlive < need) {
+                    penalty += 8000;
+                }
+            } else if (moveId == MonsterMoveId::GREMLIN_LEADER_RALLY) {
+                if (4 - bc.monsters.monstersAlive < 2) {
+                    penalty += 8000;
+                }
+            } else if (moveId == MonsterMoveId::THE_COLLECTOR_SPAWN) {
+                if (bc.monsters.monstersAlive >= 3) {
+                    penalty += 8000;
+                }
+            }
         }
 
         if (penalty < bestPenalty) {
@@ -698,10 +714,12 @@ inline CardInstance buildCardInstance(const SnapshotCard &sc, int uniqueId) {
 }
 
 // スナップショットから BattleContext を復元する。未対応の敵・カードがある場合は false を返す。
+// cppToRealMonsterIdxOut を渡すと、C++ 内部スロット idx -> 実ゲーム monsters 配列インデックスの逆変換表を返す。
 inline bool buildBattleContextFromSnapshot(
     const BattleSnapshotInput &snap,
     BattleContext &bc,
-    std::string &errorOut
+    std::string &errorOut,
+    std::vector<int> *cppToRealMonsterIdxOut = nullptr
 ) {
     bc = BattleContext();
     bc.seed = 12345;
@@ -829,31 +847,144 @@ inline bool buildBattleContextFromSnapshot(
         }
     }
 
-    // モンスター復元（実ゲームのインデックス順を完全維持）
-    if (snap.monsters.empty() || snap.monsters.size() > 5) {
-        errorOut = "モンスター数が範囲外です";
+    // モンスター復元（sts_lightspeed の召喚・分裂固定スロット前提に合わせて正規化し、逆変換表を保持）
+    if (snap.monsters.empty()) {
+        errorOut = "モンスター数が0です";
         return false;
     }
-    bc.monsters.monsterCount = static_cast<int>(snap.monsters.size());
-    bc.monsters.monstersAlive = 0;
 
-    for (int i = 0; i < bc.monsters.monsterCount; ++i) {
-        const auto &sm = snap.monsters[i];
-        Monster &m = bc.monsters.arr[i];
-        m = Monster();
-        m.idx = i;
+    // 1. まず全入力モンスターの ID 解決と特殊エンカウンター判定
+    std::vector<MonsterId> resolvedMids(snap.monsters.size(), MonsterId::INVALID);
+    int reptoRealIdx = -1;
+    int gremlinLeaderRealIdx = -1;
+    int collectorRealIdx = -1;
+    int automatonRealIdx = -1;
+    bool hasLargeSlime = false;
+    int aliveCountRaw = 0;
 
+    for (int ri = 0; ri < static_cast<int>(snap.monsters.size()); ++ri) {
+        const auto &sm = snap.monsters[ri];
         const MonsterId mid = resolveMonsterId(sm.id);
-        if (mid == MonsterId::INVALID) {
-            if (!sm.alive) {
-                // 既に死んでいる敵ならダミーでスロット維持
-                m.id = MonsterId::CULTIST;
-                m.curHp = 0;
-                m.maxHp = std::max(1, sm.max_hp);
-                continue;
-            }
+        resolvedMids[ri] = mid;
+        if (mid == MonsterId::INVALID && sm.alive) {
             errorOut = "未対応のモンスターID: " + sm.id;
             return false;
+        }
+        if (sm.alive || sm.half_dead) {
+            ++aliveCountRaw;
+            if (mid == MonsterId::REPTOMANCER) reptoRealIdx = ri;
+            if (mid == MonsterId::GREMLIN_LEADER) gremlinLeaderRealIdx = ri;
+            if (mid == MonsterId::THE_COLLECTOR) collectorRealIdx = ri;
+            if (mid == MonsterId::BRONZE_AUTOMATON) automatonRealIdx = ri;
+            if (mid == MonsterId::SLIME_BOSS || mid == MonsterId::ACID_SLIME_L || mid == MonsterId::SPIKE_SLIME_L) {
+                hasLargeSlime = true;
+            }
+        }
+    }
+
+    if (aliveCountRaw <= 0) {
+        errorOut = "生存モンスターがいません";
+        return false;
+    }
+
+    // 2. C++ スロット(0..4) -> 実ゲーム配列インデックス(ri, 空き枠は -1) の配置マップを決定
+    std::vector<int> cppToReal;
+    auto makeEmptySlots = [&](int n) {
+        cppToReal.assign(n, -1);
+    };
+
+    if (reptoRealIdx >= 0) {
+        // sts_lightspeed 前提: monsterCount=5, REPTOMANCER=idx 2, ダガー={1,4,0,3}
+        makeEmptySlots(5);
+        cppToReal[2] = reptoRealIdx;
+        const int minionSlots[4] = {1, 4, 0, 3};
+        int msPos = 0;
+        for (int ri = 0; ri < static_cast<int>(snap.monsters.size()); ++ri) {
+            if (ri == reptoRealIdx || !snap.monsters[ri].alive) continue;
+            if (msPos < 4) cppToReal[minionSlots[msPos++]] = ri;
+        }
+    } else if (gremlinLeaderRealIdx >= 0) {
+        // sts_lightspeed 前提: monsterCount=4, GREMLIN_LEADER=idx 3, ミニオン={0,1,2}
+        makeEmptySlots(4);
+        cppToReal[3] = gremlinLeaderRealIdx;
+        int msPos = 0;
+        for (int ri = 0; ri < static_cast<int>(snap.monsters.size()); ++ri) {
+            if (ri == gremlinLeaderRealIdx || !snap.monsters[ri].alive) continue;
+            if (msPos < 3) cppToReal[msPos++] = ri;
+        }
+    } else if (collectorRealIdx >= 0) {
+        // sts_lightspeed 前提: monsterCount=3, THE_COLLECTOR=idx 2, トーチヘッド={0,1}
+        makeEmptySlots(3);
+        cppToReal[2] = collectorRealIdx;
+        int msPos = 0;
+        for (int ri = 0; ri < static_cast<int>(snap.monsters.size()); ++ri) {
+            if (ri == collectorRealIdx || !snap.monsters[ri].alive) continue;
+            if (msPos < 2) cppToReal[msPos++] = ri;
+        }
+    } else if (automatonRealIdx >= 0) {
+        // sts_lightspeed 前提: monsterCount=3, BRONZE_AUTOMATON=idx 1, オーブ={0,2}
+        makeEmptySlots(3);
+        cppToReal[1] = automatonRealIdx;
+        const int orbSlots[2] = {0, 2};
+        int msPos = 0;
+        for (int ri = 0; ri < static_cast<int>(snap.monsters.size()); ++ri) {
+            if (ri == automatonRealIdx || !snap.monsters[ri].alive) continue;
+            if (msPos < 2) cppToReal[orbSlots[msPos++]] = ri;
+        }
+    } else if (snap.monsters.size() > 5 || (hasLargeSlime && snap.monsters.size() >= 5)) {
+        // 大スライム分裂時の idx2=placeIdx+1 >= 5 (bitset<5>範囲外) を防ぐため、死亡スロットを詰めて配置
+        for (int ri = 0; ri < static_cast<int>(snap.monsters.size()); ++ri) {
+            if (snap.monsters[ri].alive || snap.monsters[ri].half_dead) {
+                if (cppToReal.size() < 5) {
+                    cppToReal.push_back(ri);
+                }
+            }
+        }
+        // 大スライムが idx==4 に来た場合、前の通常敵と入れ替えて idx<=3 を保証
+        if (cppToReal.size() == 5) {
+            const MonsterId lastMid = resolvedMids[cppToReal[4]];
+            if (lastMid == MonsterId::ACID_SLIME_L || lastMid == MonsterId::SPIKE_SLIME_L) {
+                std::swap(cppToReal[0], cppToReal[4]);
+            }
+        }
+    } else {
+        // 通常戦闘は実ゲームインデックスをそのまま維持
+        for (int ri = 0; ri < static_cast<int>(snap.monsters.size()); ++ri) {
+            cppToReal.push_back(ri);
+        }
+    }
+
+    if (cppToRealMonsterIdxOut != nullptr) {
+        *cppToRealMonsterIdxOut = cppToReal;
+    }
+
+    // 3. パス 1: 全モンスターの基本状態・パワー・生存数を設定
+    bc.monsters.monsterCount = static_cast<int>(cppToReal.size());
+    bc.monsters.monstersAlive = 0;
+    for (int ci = 0; ci < 5; ++ci) {
+        bc.monsters.arr[ci] = Monster();
+        bc.monsters.arr[ci].idx = ci;
+        bc.monsters.arr[ci].curHp = 0;
+        bc.monsters.arr[ci].maxHp = 1;
+    }
+
+    for (int ci = 0; ci < bc.monsters.monsterCount; ++ci) {
+        const int ri = cppToReal[ci];
+        Monster &m = bc.monsters.arr[ci];
+        if (ri < 0) {
+            // 召喚用の空きスロット（死亡ダミー）
+            m.id = MonsterId::DAGGER;
+            m.curHp = 0;
+            m.maxHp = 1;
+            continue;
+        }
+        const auto &sm = snap.monsters[ri];
+        const MonsterId mid = resolvedMids[ri];
+        if (mid == MonsterId::INVALID) {
+            m.id = MonsterId::CULTIST;
+            m.curHp = 0;
+            m.maxHp = std::max(1, sm.max_hp);
+            continue;
         }
 
         m.id = mid;
@@ -865,7 +996,7 @@ inline bool buildBattleContextFromSnapshot(
         for (const auto &pw : sm.powers) {
             if (pw.id == "BackAttack" && bc.monsters.monsterCount == 2) {
                 // 背後を取っている敵の反対側を正面対象に設定（Act 4 矛と盾）
-                bc.player.lastTargetedMonster = static_cast<std::int8_t>(1 - i);
+                bc.player.lastTargetedMonster = static_cast<std::int8_t>(1 - ci);
             } else {
                 applyMonsterPower(m, pw.id, pw.amount);
             }
@@ -882,6 +1013,21 @@ inline bool buildBattleContextFromSnapshot(
 
         if (sm.alive && !sm.half_dead) {
             ++bc.monsters.monstersAlive;
+        }
+    }
+
+    if (bc.monsters.monstersAlive <= 0) {
+        errorOut = "生存モンスターがいません";
+        return false;
+    }
+
+    // 4. パス 2: 全生存数確定後に今ターン意図（MonsterMoveId）を特定
+    for (int ci = 0; ci < bc.monsters.monsterCount; ++ci) {
+        const int ri = cppToReal[ci];
+        if (ri < 0) continue;
+        const auto &sm = snap.monsters[ri];
+        Monster &m = bc.monsters.arr[ci];
+        if (sm.alive && !sm.half_dead) {
             const MonsterMoveId mv = matchMonsterMove(
                 bc, m, sm.is_attacking, sm.move_base_damage, sm.move_hits, sm.intent
             );
@@ -892,11 +1038,6 @@ inline bool buildBattleContextFromSnapshot(
             // halfDead の Darkling に有効な復活待機ムーブを設定（INVALID 警告回避）
             m.moveHistory[0] = MonsterMoveId::DARKLING_REINCARNATE;
         }
-    }
-
-    if (bc.monsters.monstersAlive <= 0) {
-        errorOut = "生存モンスターがいません";
-        return false;
     }
 
     // エンカウンター種別のヒント（ボス/心臓判定用）

@@ -847,7 +847,8 @@ static CombatSearchResult searchBattleSnapshotPy(
 
     BattleContext bc;
     std::string errMsg;
-    if (!buildBattleContextFromSnapshot(snap, bc, errMsg)) {
+    std::vector<int> cppToRealMonsterIdx;
+    if (!buildBattleContextFromSnapshot(snap, bc, errMsg, &cppToRealMonsterIdx)) {
         throw std::runtime_error("戦闘スナップショット復元失敗: " + errMsg);
     }
 
@@ -862,8 +863,22 @@ static CombatSearchResult searchBattleSnapshotPy(
     cfg.is_heart = snap.is_heart;
     cfg.rng_seed = rng_seed;
 
-    py::gil_scoped_release release;
-    return searchBattleDeterminized(bc, cfg);
+    CombatSearchResult result;
+    {
+        py::gil_scoped_release release;
+        result = searchBattleDeterminized(bc, cfg);
+    }
+
+    // 召喚・分裂系ボスで正規化した C++ モンスタースロット番号を、実ゲームの monsters 配列番号へ逆変換
+    for (auto &cand : result.candidates) {
+        if ((cand.kind == "CARD" || cand.kind == "POTION") &&
+            cand.target_idx >= 0 &&
+            cand.target_idx < static_cast<int>(cppToRealMonsterIdx.size()) &&
+            cppToRealMonsterIdx[cand.target_idx] >= 0) {
+            cand.target_idx = cppToRealMonsterIdx[cand.target_idx];
+        }
+    }
+    return result;
 }
 
 }  // namespace spire
