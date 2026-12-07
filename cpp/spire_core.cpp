@@ -881,6 +881,21 @@ PYBIND11_MODULE(spire_core, m) {
           py::arg("rng_seed") = 42,
           "実ゲーム（CommunicationMod）戦闘スナップショットから C++ 先読み探索を実行する");
 
+    m.def("resolve_card_id", [](const std::string &raw) -> int {
+        const auto cid = spire::resolveCardId(raw);
+        return cid == sts::CardId::INVALID ? -1 : static_cast<int>(cid);
+    }, py::arg("raw_id"), "CommunicationMod カード ID 文字列を sts::CardId 整数値へ変換する（未知は -1）");
+
+    m.def("resolve_relic_id", [](const std::string &raw) -> int {
+        const auto rid = spire::resolveRelicId(raw);
+        return rid == sts::RelicId::INVALID ? -1 : static_cast<int>(rid);
+    }, py::arg("raw_id"), "CommunicationMod レリック ID 文字列を sts::RelicId 整数値へ変換する（未知は -1）");
+
+    m.def("resolve_monster_id", [](const std::string &raw) -> int {
+        const auto mid = spire::resolveMonsterId(raw);
+        return mid == sts::MonsterId::INVALID ? -1 : static_cast<int>(mid);
+    }, py::arg("raw_id"), "CommunicationMod モンスター ID 文字列を sts::MonsterId 整数値へ変換する（未知は -1）");
+
     py::class_<spire::ActionInfo>(m, "ActionInfo")
         .def_readonly("index", &spire::ActionInfo::index)
         .def_readonly("bits", &spire::ActionInfo::bits)

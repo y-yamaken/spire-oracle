@@ -598,7 +598,19 @@ class MacroStrategy:
                 upgraded = raw.endswith("+")
             base_name = _clean_card_name(cname)
 
-            if stype in ("UPGRADE", "DUPLICATE", "BOTTLE", "OBTAIN"):
+            if stype == "COMBAT_PICK":
+                # 戦闘中の GRID（Headbutt / Exhume / Liquid Memories 等）は戦闘価値の高いカードを選ぶ
+                if base_name in {"Ascender's Bane", "Clumsy", "Decay", "Doubt", "Injury", "Normality", "Pain", "Parasite", "Regret", "Shame", "Writhe", "Wound", "Dazed", "Burn", "Slimed", "Void"}:
+                    val = -50.0
+                    reason = "COMBAT_PICK: 呪い・状態異常を回避"
+                elif base_name in ("Strike", "Defend"):
+                    val = 25.0 + (8.0 if upgraded else 0.0)
+                    reason = f"COMBAT_PICK: 初期カード ({base_name})"
+                else:
+                    val = CARD_BASE_SCORE.get(base_name, 60.0) + (12.0 if upgraded else 0.0)
+                    reason = f"COMBAT_PICK: 戦闘価値 {val:.0f}"
+                scored.append(MacroCandidate(a.index, lbl, val, reason))
+            elif stype in ("UPGRADE", "DUPLICATE", "BOTTLE", "OBTAIN"):
                 prio = UPGRADE_PRIORITY.get(base_name, CARD_BASE_SCORE.get(base_name, 50.0))
                 if stype == "DUPLICATE" and upgraded:
                     prio += 12.0

@@ -13,9 +13,14 @@ import logging
 from typing import Any
 
 from spire_ai import spire_core
-from spire_ai.bridge.comm_parser import CommAction, build_battle_snapshot, parse_comm_message
+from spire_ai.bridge.comm_parser import (
+    CommAction,
+    build_battle_snapshot,
+    parse_comm_message,
+    resolve_card_vocab_id,
+)
 from spire_ai.env import LegalAction
-from spire_ai.macro import CARD_BASE_SCORE, MacroStrategy, score_card_for_deck
+from spire_ai.macro import CARD_BASE_SCORE, UPGRADE_PRIORITY, MacroStrategy, score_card_for_deck
 from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
 
 logger = logging.getLogger("spire_oracle.comm")
@@ -154,6 +159,150 @@ class CommAdvisor:
             state=state,
         )
 
+    def _build_macro_afterstate(
+        self,
+        state: dict[str, Any],
+        action: CommAction,
+    ) -> dict[str, Any] | None:
+        """非戦闘の 1 候補行動に対する仮想 Afterstate（学習時と同一フォーマット）を構築する。"""
+        raw_screen = str(state.get("raw_screen_type", "")).upper()
+        meta = action.meta or {}
+        lbl = action.label
+
+        # 1. カード報酬（Pick Card / Skip）
+        if raw_screen == "CARD_REWARD" or lbl.startswith("Pick Card:"):
+            if lbl.startswith("Pick Card:"):
+                sim_s = copy.deepcopy(state)
+                card_obj = meta.get("card_obj")
+                if isinstance(card_obj, dict):
+                    sim_s["deck"].append(dict(card_obj))
+                else:
+                    raw_name = lbl.replace("Pick Card:", "").split("(", 1)[0].strip()
+                    clean = raw_name.rstrip("+")
+                    sim_s["deck"].append(
+                        {
+                            "id": resolve_card_vocab_id({"name": clean}, clean),
+                            "name": clean,
+                            "upgraded": raw_name.endswith("+"),
+                            "upgrade_count": 1 if raw_name.endswith("+") else 0,
+                            "type": 0,
+                            "rarity": 1,
+                        }
+                    )
+                return sim_s
+            if lbl.startswith("Proceed / Skip"):
+                return state
+            return None
+
+        # 2. 鍛冶・カード削除（GRID 画面）
+        if raw_screen == "GRID" and lbl.startswith("Select Card:"):
+            sel_type = str(meta.get("select_type") or state.get("card_select", {}).get("select_type", ""))
+            card_obj = meta.get("card_obj")
+            if not isinstance(card_obj, dict):
+                return None
+            target_id = int(card_obj.get("id", -1))
+            target_name = str(card_obj.get("name", ""))
+            target_upg = bool(card_obj.get("upgraded", False))
+
+            if sel_type == "UPGRADE":
+                sim_s = copy.deepcopy(state)
+                for dc in sim_s["deck"]:
+                    if (dc.get("id") == target_id or dc.get("name") == target_name) and not dc.get("upgraded", False):
+                        dc["upgraded"] = True
+                        dc["upgrade_count"] = int(dc.get("upgrade_count", 0)) + 1
+                        return sim_s
+                return sim_s
+            if sel_type == "REMOVE":
+                sim_s = copy.deepcopy(state)
+                for i, dc in enumerate(sim_s["deck"]):
+                    if (dc.get("id") == target_id or dc.get("name") == target_name) and bool(dc.get("upgraded", False)) == target_upg:
+                        sim_s["deck"].pop(i)
+                        return sim_s
+                return sim_s
+            return None
+
+        # 3. 焚き火（Rest / Smith / Recall）
+        if raw_screen == "REST":
+            if lbl.startswith("Rest"):
+                sim_s = copy.deepcopy(state)
+                max_hp = max(1, int(sim_s.get("max_hp", 80)))
+                heal = max(1, int(max_hp * 0.30))
+                sim_s["cur_hp"] = min(max_hp, int(sim_s.get("cur_hp", 0)) + heal)
+                return sim_s
+            if lbl.startswith("Smith"):
+                sim_s = copy.deepcopy(state)
+                best_idx = -1
+                best_prio = -1.0
+                for i, dc in enumerate(sim_s["deck"]):
+                    if dc.get("upgraded", False):
+                        continue
+                    cname = str(dc.get("name", ""))
+                    prio = float(UPGRADE_PRIORITY.get(cname, CARD_BASE_SCORE.get(cname, 40.0)))
+                    if prio > best_prio:
+                        best_prio = prio
+                        best_idx = i
+                if best_idx >= 0:
+                    sim_s["deck"][best_idx]["upgraded"] = True
+                    sim_s["deck"][best_idx]["upgrade_count"] = int(sim_s["deck"][best_idx].get("upgrade_count", 0)) + 1
+                return sim_s
+            if lbl.startswith("Recall"):
+                sim_s = copy.deepcopy(state)
+                sim_s.setdefault("keys", {})["red"] = True
+                return sim_s
+            return None
+
+        # 4. ボスレリック報酬
+        if raw_screen == "BOSS_REWARD":
+            if lbl.startswith("Boss Relic:"):
+                relic_obj = meta.get("relic_obj")
+                if isinstance(relic_obj, dict):
+                    sim_s = copy.deepcopy(state)
+                    sim_s["relics"].append(dict(relic_obj))
+                    return sim_s
+            if lbl.startswith("Proceed / Skip"):
+                return state
+            return None
+
+        # 5. ショップ購入・削除・退店
+        if raw_screen == "SHOP_SCREEN":
+            shop_kind = meta.get("shop_kind")
+            price = int(meta.get("price", 0))
+            if shop_kind == "card" and isinstance(meta.get("card_obj"), dict):
+                sim_s = copy.deepcopy(state)
+                sim_s["gold"] = max(0, int(sim_s.get("gold", 0)) - price)
+                sim_s["deck"].append(dict(meta["card_obj"]))
+                return sim_s
+            if shop_kind == "relic" and isinstance(meta.get("relic_obj"), dict):
+                sim_s = copy.deepcopy(state)
+                sim_s["gold"] = max(0, int(sim_s.get("gold", 0)) - price)
+                sim_s["relics"].append(dict(meta["relic_obj"]))
+                return sim_s
+            if shop_kind == "purge":
+                sim_s = copy.deepcopy(state)
+                sim_s["gold"] = max(0, int(sim_s.get("gold", 0)) - price)
+                curses = {"Ascender's Bane", "Clumsy", "Decay", "Doubt", "Injury", "Normality", "Pain", "Parasite", "Regret", "Shame", "Writhe"}
+                rm_idx = -1
+                for i, dc in enumerate(sim_s["deck"]):
+                    if str(dc.get("name", "")) in curses:
+                        rm_idx = i
+                        break
+                if rm_idx < 0:
+                    for target in ("Strike", "Defend"):
+                        for i, dc in enumerate(sim_s["deck"]):
+                            if str(dc.get("name", "")) == target and not dc.get("upgraded", False):
+                                rm_idx = i
+                                break
+                        if rm_idx >= 0:
+                            break
+                if rm_idx >= 0:
+                    sim_s["deck"].pop(rm_idx)
+                return sim_s
+            if lbl.startswith("Leave Shop") or lbl.startswith("Proceed"):
+                return state
+            return None
+
+        return None
+
     def _rank_macro_actions(
         self,
         state: dict[str, Any],
@@ -176,29 +325,15 @@ class CommAdvisor:
         heur = self.macro.decide(state, legal)
         heur_map = {c.action_index: c for c in heur.candidates}
 
-        # カード報酬では仮想的にデッキへカードを追加した Afterstate を NN で評価し ΔWin% を算出
+        # 全非戦闘（カード報酬・鍛冶・削除・休憩・ボスレリック・ショップ）の Afterstate を NN でバッチ評価
         nn_deltas: dict[int, tuple[float, float]] = {}
         if self.evaluator is not None and base_pred is not None:
             after_states: list[dict[str, Any]] = []
             eval_indices: list[int] = []
             for a in comm_actions:
-                if a.label.startswith("Pick Card:"):
-                    raw_name = a.label.replace("Pick Card:", "").strip()
-                    sim_s = copy.deepcopy(state)
-                    sim_s["deck"].append(
-                        {
-                            "id": 1,
-                            "name": raw_name.rstrip("+"),
-                            "upgraded": raw_name.endswith("+"),
-                            "upgrade_count": 1 if raw_name.endswith("+") else 0,
-                            "type": 0,
-                            "rarity": 1,
-                        }
-                    )
+                sim_s = self._build_macro_afterstate(state, a)
+                if sim_s is not None:
                     after_states.append(sim_s)
-                    eval_indices.append(a.index)
-                elif a.label.startswith("Proceed / Skip"):
-                    after_states.append(state)
                     eval_indices.append(a.index)
 
             if after_states:
@@ -230,8 +365,8 @@ class CommAdvisor:
             if a.index in nn_deltas:
                 dw, df = nn_deltas[a.index]
                 delta_w = round(dw, 2)
-                score += dw * 2.5 + df * 1.5
-                reason = f"NN勝率 {dw:+.1f}% / 到達 {df:+.1f}F | {reason}"
+                score += dw * 4.0 + df * 3.0
+                reason = f"NN勝率 {dw:+.2f}% / 到達 {df:+.2f}F | {reason}"
             scored.append((score, a, reason, delta_w))
 
         scored.sort(key=lambda x: x[0], reverse=True)

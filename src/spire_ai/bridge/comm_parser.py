@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import hashlib
 from typing import Any
 
+from spire_ai import spire_core
 from spire_ai.nn.encoder import CARD_VOCAB_SIZE, MONSTER_VOCAB_SIZE, RELIC_VOCAB_SIZE
 
 
@@ -25,12 +26,74 @@ class CommAction:
 
 
 def _stable_id(name: str, vocab_size: int) -> int:
-    """名前から決定的な範囲内 ID を生成する（未知カード・Mod カード対応のフォールバック）。"""
+    """未知カード・Mod カード用の決定的フォールバック ID を生成する。"""
     clean = name.rstrip("+").strip().lower()
     if not clean:
         return 0
     digest = hashlib.blake2b(clean.encode("utf-8", errors="replace"), digest_size=4).digest()
     return 1 + (int.from_bytes(digest, "little") % max(1, vocab_size - 1))
+
+
+def resolve_card_vocab_id(card_obj: dict[str, Any], canon_name: str | None = None) -> int:
+    """CommunicationMod カード辞書を学習時と同一の sts::CardId 整数値へ解決する。"""
+    candidates = [
+        str(card_obj.get("id", "")).strip(),
+        str(card_obj.get("name", "")).strip(),
+        canon_name or "",
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        cid = int(spire_core.resolve_card_id(raw))
+        if 0 <= cid < CARD_VOCAB_SIZE:
+            return cid
+    fallback = canon_name or str(card_obj.get("id") or card_obj.get("name") or "")
+    return _stable_id(fallback, CARD_VOCAB_SIZE)
+
+
+def resolve_relic_vocab_id(relic_obj: dict[str, Any]) -> int:
+    """CommunicationMod レリック辞書を学習時と同一の sts::RelicId 整数値へ解決する。"""
+    for key in ("id", "name"):
+        raw = str(relic_obj.get(key, "")).strip()
+        if not raw:
+            continue
+        rid = int(spire_core.resolve_relic_id(raw))
+        if 0 <= rid < RELIC_VOCAB_SIZE:
+            return rid
+    fallback = str(relic_obj.get("id") or relic_obj.get("name") or "")
+    return _stable_id(fallback, RELIC_VOCAB_SIZE)
+
+
+def resolve_monster_vocab_id(raw_id: str, fallback_name: str = "") -> int:
+    """CommunicationMod モンスター／ボス ID を学習時と同一の sts::MonsterId 整数値へ解決する。"""
+    for raw in (raw_id.strip(), fallback_name.strip()):
+        if not raw:
+            continue
+        mid = int(spire_core.resolve_monster_id(raw))
+        if 0 <= mid < MONSTER_VOCAB_SIZE:
+            return mid
+    return _stable_id(raw_id or fallback_name, MONSTER_VOCAB_SIZE)
+
+
+def _build_encoded_card_dict(card_obj: dict[str, Any]) -> dict[str, Any]:
+    """CommunicationMod カード辞書を encoder.py / macro.py 共通の公式 ID 付き辞書へ変換する。"""
+    disp_name = str(card_obj.get("name", "Unknown"))
+    canon_name = _canonical_card_name(card_obj)
+    upgrades = int(card_obj.get("upgrades", 0))
+    return {
+        "id": resolve_card_vocab_id(card_obj, canon_name),
+        "raw_id": str(card_obj.get("id", "")).strip(),
+        "name": canon_name,
+        "display_name": disp_name.rstrip("+"),
+        "upgraded": upgrades > 0 or disp_name.endswith("+"),
+        "upgrade_count": upgrades,
+        "type": {"ATTACK": 0, "SKILL": 1, "POWER": 2, "CURSE": 3, "STATUS": 4}.get(
+            str(card_obj.get("type", "")).upper(), 0
+        ),
+        "rarity": {"COMMON": 0, "UNCOMMON": 1, "RARE": 2, "BASIC": 3}.get(
+            str(card_obj.get("rarity", "")).upper(), 0
+        ),
+    }
 
 
 # CommunicationMod の内部カード ID を Spire Oracle の標準英語名へ正規化
@@ -256,27 +319,8 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
     in_battle = bool(combat) and screen_type in ("NONE", "", "HAND_SELECT")
     mapped_screen = _map_screen_type(screen_type, in_battle)
 
-    # デッキ・レリック・ポーション変換
-    deck_list: list[dict[str, Any]] = []
-    for c in gs.get("deck", []):
-        disp_name = str(c.get("name", "Unknown"))
-        canon_name = _canonical_card_name(c)
-        upgrades = int(c.get("upgrades", 0))
-        deck_list.append(
-            {
-                "id": _stable_id(canon_name, CARD_VOCAB_SIZE),
-                "name": canon_name,
-                "display_name": disp_name.rstrip("+"),
-                "upgraded": upgrades > 0 or disp_name.endswith("+"),
-                "upgrade_count": upgrades,
-                "type": {"ATTACK": 0, "SKILL": 1, "POWER": 2, "CURSE": 3, "STATUS": 4}.get(
-                    str(c.get("type", "")).upper(), 0
-                ),
-                "rarity": {"COMMON": 0, "UNCOMMON": 1, "RARE": 2, "BASIC": 3}.get(
-                    str(c.get("rarity", "")).upper(), 0
-                ),
-            }
-        )
+    # デッキ・レリック・ポーション変換（すべて学習時と同一の sts::* 公式 enum ID を使用）
+    deck_list: list[dict[str, Any]] = [_build_encoded_card_dict(c) for c in gs.get("deck", [])]
 
     relic_list: list[dict[str, Any]] = []
     for r in gs.get("relics", []):
@@ -284,7 +328,7 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         rname = str(r.get("name", rid_str))
         relic_list.append(
             {
-                "id": _stable_id(rid_str, RELIC_VOCAB_SIZE),
+                "id": resolve_relic_vocab_id(r),
                 "name": rname,
                 "canonical_name": rid_str,
                 "data": int(r.get("counter", 0)),
@@ -322,7 +366,7 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         "cur_hp": int(gs.get("current_hp", 0)),
         "max_hp": max(1, int(gs.get("max_hp", 80))),
         "gold": int(gs.get("gold", 0)),
-        "boss_id": _stable_id(str(gs.get("act_boss", "")), MONSTER_VOCAB_SIZE),
+        "boss_id": resolve_monster_vocab_id(str(gs.get("act_boss", ""))),
         "cur_room": str(gs.get("room_type", "")),
         "keys": {
             "red": bool(keys_raw.get("ruby", False)),
@@ -350,7 +394,7 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
             upgrades = int(hc.get("upgrades", 0))
             hand_list.append(
                 {
-                    "id": _stable_id(canon_hname, CARD_VOCAB_SIZE),
+                    "id": resolve_card_vocab_id(hc, canon_hname),
                     "name": canon_hname,
                     "display_name": hname.rstrip("+"),
                     "upgraded": upgrades > 0 or hname.endswith("+"),
@@ -366,7 +410,8 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         monster_list = []
         total_incoming = 0
         for midx, m in enumerate(monsters_raw):
-            mname = str(m.get("name", "Monster"))
+            mid_str = str(m.get("id", ""))
+            mname = str(m.get("name", mid_str or "Monster"))
             is_gone = bool(m.get("is_gone", False))
             half_dead = bool(m.get("half_dead", False))
             cur_hp = int(m.get("current_hp", 0))
@@ -382,7 +427,7 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
             monster_list.append(
                 {
                     "idx": midx,
-                    "id": _stable_id(mname, MONSTER_VOCAB_SIZE),
+                    "id": resolve_monster_vocab_id(mid_str, mname),
                     "name": mname,
                     "cur_hp": cur_hp,
                     "max_hp": max(1, int(m.get("max_hp", max(1, cur_hp)))),
@@ -529,22 +574,13 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
                 sel_type = "REMOVE"
             elif screen_state_obj.get("for_transform"):
                 sel_type = "TRANSFORM"
+            elif combat:
+                # 戦闘中の GRID（Headbutt / Hologram / Exhume / Liquid Memories 等）は鍛冶ではなく戦闘用ピック
+                sel_type = "COMBAT_PICK"
             else:
                 sel_type = "UPGRADE"
 
-            cs_cards = []
-            for gc in grid_cards:
-                canon = _canonical_card_name(gc)
-                disp = str(gc.get("name", canon))
-                upgrades = int(gc.get("upgrades", 0))
-                cs_cards.append(
-                    {
-                        "id": _stable_id(canon, CARD_VOCAB_SIZE),
-                        "name": canon,
-                        "display_name": disp.rstrip("+"),
-                        "upgraded": upgrades > 0 or disp.endswith("+"),
-                    }
-                )
+            cs_cards = [_build_encoded_card_dict(gc) for gc in grid_cards]
             state["card_select"] = {
                 "select_type": sel_type,
                 "to_select_count": int(screen_state_obj.get("num_cards", 1)),
@@ -568,6 +604,49 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
                         label = "Move to Boss"
                     else:
                         label = f"Map ({nx},{ny}) {room}"
+                elif screen_type == "CARD_REWARD":
+                    reward_cards = screen_state_obj.get("cards") or []
+                    if idx < len(reward_cards) and isinstance(reward_cards[idx], dict):
+                        meta["card_obj"] = _build_encoded_card_dict(reward_cards[idx])
+                elif screen_type == "BOSS_REWARD":
+                    boss_relics = screen_state_obj.get("relics") or []
+                    if idx < len(boss_relics) and isinstance(boss_relics[idx], dict):
+                        br = boss_relics[idx]
+                        meta["relic_obj"] = {
+                            "id": resolve_relic_vocab_id(br),
+                            "name": str(br.get("name", br.get("id", ch_str))),
+                            "canonical_name": str(br.get("id", br.get("name", ch_str))),
+                            "data": int(br.get("counter", 0)),
+                        }
+                elif screen_type == "GRID":
+                    grid_cards = screen_state_obj.get("cards") or []
+                    if idx < len(grid_cards) and isinstance(grid_cards[idx], dict):
+                        meta["card_obj"] = _build_encoded_card_dict(grid_cards[idx])
+                        meta["select_type"] = state.get("card_select", {}).get("select_type", "UPGRADE")
+                elif screen_type == "SHOP_SCREEN":
+                    low = ch_str.lower()
+                    if "purge" in low:
+                        meta["shop_kind"] = "purge"
+                        meta["price"] = int(screen_state_obj.get("purge_cost", 75))
+                    else:
+                        for sc in screen_state_obj.get("cards") or []:
+                            if str(sc.get("name", "")).lower() == low or str(sc.get("id", "")).lower() == low:
+                                meta["shop_kind"] = "card"
+                                meta["price"] = int(sc.get("price", 0))
+                                meta["card_obj"] = _build_encoded_card_dict(sc)
+                                break
+                        if "shop_kind" not in meta:
+                            for sr in screen_state_obj.get("relics") or []:
+                                if str(sr.get("name", "")).lower() == low or str(sr.get("id", "")).lower() == low:
+                                    meta["shop_kind"] = "relic"
+                                    meta["price"] = int(sr.get("price", 0))
+                                    meta["relic_obj"] = {
+                                        "id": resolve_relic_vocab_id(sr),
+                                        "name": str(sr.get("name", sr.get("id", ch_str))),
+                                        "canonical_name": str(sr.get("id", sr.get("name", ch_str))),
+                                        "data": int(sr.get("counter", 0)),
+                                    }
+                                    break
                 actions.append(
                     CommAction(
                         index=len(actions),

@@ -818,3 +818,87 @@ def test_comm_trace_logger_and_analyzer(tmp_path) -> None:
     l3 = CommTraceLogger(trace_dir=trace_dir, enabled=True, max_files=2, session_tag="test03")
     l3.close()
     assert len(list(trace_dir.glob("comm_trace_*.jsonl"))) == 2
+
+
+def test_comm_vocab_ids_match_simulator_and_full_afterstate_nn() -> None:
+    """実機パーサーのカード/レリック/敵IDが学習時sts_lightspeedと完全一致し、全非戦闘でAfterstate NN評価が効くこと。"""
+    from spire_ai import spire_core
+    from spire_ai.env import SpireEnvironment
+
+    # 1. シミュレータ初期状態（アイアンクラッド）と実機パーサーの ID 一致を確認
+    env = SpireEnvironment("IRONCLAD", seed=1, ascension=0)
+    sim_state = env.get_state()
+    sim_strike_id = next(c["id"] for c in sim_state["deck"] if c["name"] == "Strike")
+    sim_defend_id = next(c["id"] for c in sim_state["deck"] if c["name"] == "Defend")
+    sim_bash_id = next(c["id"] for c in sim_state["deck"] if c["name"] == "Bash")
+    sim_bb_id = next(r["id"] for r in sim_state["relics"] if r["name"] == "Burning Blood")
+
+    comm_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "cancel"],
+        "game_state": {
+            "act": 1,
+            "floor": 15,
+            "ascension_level": 20,
+            "current_hp": 56,
+            "max_hp": 75,
+            "gold": 250,
+            "act_boss": "Hexaghost",
+            "room_type": "RestRoom",
+            "screen_type": "GRID",
+            "choice_list": ["ストライク", "強打"],
+            "screen_state": {
+                "for_upgrade": True,
+                "for_purge": False,
+                "for_transform": False,
+                "num_cards": 1,
+                "confirm_up": False,
+                "cards": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "type": "ATTACK", "rarity": "BASIC"},
+                    {"id": "Bash", "name": "強打", "upgrades": 0, "type": "ATTACK", "rarity": "BASIC"},
+                ],
+            },
+            "keys": {},
+            "deck": [
+                {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "type": "ATTACK", "rarity": "BASIC"},
+                {"id": "Defend_R", "name": "防御", "upgrades": 0, "type": "SKILL", "rarity": "BASIC"},
+                {"id": "Bash", "name": "強打", "upgrades": 0, "type": "ATTACK", "rarity": "BASIC"},
+            ],
+            "relics": [{"id": "Burning Blood", "name": "バーニングブラッド", "counter": -1}],
+            "potions": [],
+        },
+    }
+    parsed_state, _ = parse_comm_message(comm_msg)
+    assert parsed_state["deck"][0]["id"] == sim_strike_id
+    assert parsed_state["deck"][1]["id"] == sim_defend_id
+    assert parsed_state["deck"][2]["id"] == sim_bash_id
+    assert parsed_state["relics"][0]["id"] == sim_bb_id
+    assert parsed_state["boss_id"] == spire_core.resolve_monster_id("Hexaghost")
+
+    # 2. GRID (鍛冶) でも NN Afterstate 評価が動作すること
+    net = SpireOracleNet(OracleModelConfig(d_model=64, nhead=4, num_layers=2, dim_feedforward=128))
+    evaluator = OracleEvaluator(net, device="cpu")
+    advisor = CommAdvisor(evaluator=evaluator, target_heart=True)
+    adv_smith = advisor.advise(comm_msg)
+    assert any(c.delta_win_pct is not None and "NN勝率" in c.reason for c in adv_smith.candidates)
+
+    # 3. 戦闘中の GRID (Headbutt 等) が UPGRADE ではなく COMBAT_PICK になること
+    combat_grid_msg = json.loads(json.dumps(comm_msg))
+    combat_grid_msg["game_state"]["screen_state"]["for_upgrade"] = False
+    combat_grid_msg["game_state"]["screen_state"]["cards"] = [
+        {"id": "Burn", "name": "火傷", "upgrades": 0, "type": "STATUS", "rarity": "COMMON"},
+        {"id": "Carnage", "name": "大虐殺", "upgrades": 0, "type": "ATTACK", "rarity": "UNCOMMON"},
+    ]
+    combat_grid_msg["game_state"]["choice_list"] = ["火傷", "大虐殺"]
+    combat_grid_msg["game_state"]["combat_state"] = {
+        "turn": 5,
+        "player": {"current_hp": 40, "max_hp": 75, "energy": 1, "block": 5, "powers": []},
+        "hand": [],
+        "monsters": [],
+    }
+    p_cg, _ = parse_comm_message(combat_grid_msg)
+    assert p_cg["card_select"]["select_type"] == "COMBAT_PICK"
+    adv_cg = advisor.advise(combat_grid_msg)
+    assert adv_cg.best_command == "CHOOSE 1"  # 火傷ではなく大虐殺を山札トップへ
+    assert "COMBAT_PICK" in adv_cg.candidates[0].reason
