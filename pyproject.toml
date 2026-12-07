@@ -1,0 +1,20 @@
+[project]
+name = "spire-oracle"
+version = "0.1.0"
+description = "Spire Oracle: 階層型ハイブリッド探索 × 思考可視化 Slay the Spire AI (A20H 目標)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "cmake>=3.25",
+    "ninja>=1.11",
+    "pybind11>=2.13",
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

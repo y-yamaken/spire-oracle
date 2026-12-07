@@ -1,0 +1,704 @@
+// 戦闘特化・不完全情報先読み探索エンジン（Determinized Multi-Turn Beam Search）
+// 山札の並び順と未来 RNG を複数ワールドで再サンプリング（シード非依存）し、
+// ターン内の状態重複排除付きビームサーチ＋複数ターン先読みで各合法手の期待値を算出する。
+
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <random>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "combat/BattleContext.h"
+#include "constants/MonsterEncounters.h"
+#include "constants/PlayerStatusEffects.h"
+#include "constants/Potions.h"
+#include "constants/Relics.h"
+#include "constants/Rooms.h"
+#include "sim/PrintHelpers.h"
+#include "sim/search/Action.h"
+#include "sim/search/ExpertKnowledge.h"
+
+namespace spire {
+
+using namespace sts;
+
+// 探索設定パラメータ
+struct CombatSearchConfig {
+    int determinizations = 8;      // 山札・RNG 再サンプリングのワールド数
+    int lookahead_turns = 1;       // 現在ターン終了後、さらに何ターン先まで読むか
+    int intra_turn_beam = 16;      // 1ターン内の各手数ごとのビーム幅
+    int inter_turn_beam = 4;       // ターンを跨いで保持する上位盤面数
+    int max_actions_per_turn = 14; // 無限ループ防止のための1ターン最大行動数
+    bool is_elite = false;
+    bool is_boss = false;
+    bool is_heart = false;
+    std::uint64_t rng_seed = 42;
+};
+
+// 1 つの候補手に対する探索統計（思考可視化＆意思決定用）
+struct CandidateEval {
+    int action_index = 0;
+    std::uint32_t bits = 0;
+    std::string kind;
+    std::string label;
+    double mean_score = 0.0;
+    double expected_hp = 0.0;
+    double expected_damage = 0.0;
+    double win_rate = 0.0;
+    double lethal_rate = 0.0;
+    std::vector<std::string> sample_pv; // 代表ワールドでの読み筋（次以降の行動列）
+};
+
+// 戦闘探索の全体結果
+struct CombatSearchResult {
+    int best_action_index = 0;
+    int determinizations = 0;
+    std::int64_t nodes_expanded = 0;
+    std::vector<CandidateEval> candidates; // mean_score 降順でソート済み
+};
+
+// 戦闘行動の人間可読ラベルを生成
+inline std::string describeBattleAction(const BattleContext &bc, const search::Action &a) {
+    std::ostringstream oss;
+    a.printDesc(oss, bc);
+    return oss.str();
+}
+
+// 戦闘行動の種類文字列を取得
+inline std::string battleActionKind(const search::Action &a) {
+    switch (a.getActionType()) {
+        case search::ActionType::CARD: return "CARD";
+        case search::ActionType::POTION: return "POTION";
+        case search::ActionType::SINGLE_CARD_SELECT: return "SINGLE_CARD_SELECT";
+        case search::ActionType::MULTI_CARD_SELECT: return "MULTI_CARD_SELECT";
+        case search::ActionType::END_TURN: return "END_TURN";
+    }
+    return "UNKNOWN";
+}
+
+// 戦闘中の全合法手を列挙する（同一カード手札の重複は枝刈り）
+inline std::vector<search::Action> enumerateBattleActions(const BattleContext &bc) {
+    std::vector<search::Action> actions;
+    if (bc.outcome != Outcome::UNDECIDED) {
+        return actions;
+    }
+
+    if (bc.inputState == InputState::CARD_SELECT) {
+        return search::Action::enumerateCardSelectActions(bc);
+    }
+
+    if (bc.inputState != InputState::PLAYER_NORMAL) {
+        return actions;
+    }
+
+    // 1. カード使用行動
+    if (bc.isCardPlayAllowed()) {
+        fixed_list<std::pair<int, int>, 10> playableHandIdxs;
+        for (int handIdx = 0; handIdx < bc.cards.cardsInHand; ++handIdx) {
+            const auto &c = bc.cards.hand[handIdx];
+            if (!c.canUseOnAnyTarget(bc)) {
+                continue;
+            }
+
+            bool isUniqueAction = true;
+            if (handIdx > 0) {
+                const auto &lastCard = bc.cards.hand[handIdx - 1];
+                const bool isEqualToLast =
+                    c.id == lastCard.id &&
+                    c.getUpgradeCount() == lastCard.getUpgradeCount() &&
+                    c.costForTurn == lastCard.costForTurn &&
+                    c.cost == lastCard.cost &&
+                    c.freeToPlayOnce == lastCard.freeToPlayOnce &&
+                    c.specialData == lastCard.specialData;
+                if (isEqualToLast) {
+                    isUniqueAction = false;
+                }
+            }
+
+            if (isUniqueAction) {
+                playableHandIdxs.push_back({handIdx, search::Expert::getPlayOrdering(c.getId())});
+            }
+        }
+
+        std::sort(playableHandIdxs.begin(), playableHandIdxs.end(),
+                  [](const auto &a, const auto &b) { return a.second < b.second; });
+
+        for (const auto &pair : playableHandIdxs) {
+            const int handIdx = pair.first;
+            const auto &c = bc.cards.hand[handIdx];
+            if (c.requiresTarget()) {
+                for (int tIdx = bc.monsters.monsterCount - 1; tIdx >= 0; --tIdx) {
+                    if (!bc.monsters.arr[tIdx].isTargetable()) {
+                        continue;
+                    }
+                    actions.emplace_back(search::ActionType::CARD, handIdx, tIdx);
+                }
+            } else {
+                actions.emplace_back(search::ActionType::CARD, handIdx);
+            }
+        }
+    }
+
+    // 2. ポーション使用行動
+    const bool hasValidTarget = bc.monsters.getTargetableCount() > 0;
+    for (int pIdx = 0; pIdx < bc.potionCapacity; ++pIdx) {
+        const auto p = bc.potions[pIdx];
+        if (p == Potion::EMPTY_POTION_SLOT) {
+            continue;
+        }
+        if (p == Potion::FAIRY_POTION) {
+            // フェアリーポーションは破棄する意味がないため探索からは除外（実環境操作では別扱い可）
+            continue;
+        }
+        if (!potionRequiresTarget(p)) {
+            actions.emplace_back(search::ActionType::POTION, pIdx);
+            continue;
+        }
+        if (!hasValidTarget) {
+            continue;
+        }
+        for (int tIdx = 0; tIdx < bc.monsters.monsterCount; ++tIdx) {
+            if (bc.monsters.arr[tIdx].isTargetable()) {
+                actions.emplace_back(search::ActionType::POTION, pIdx, tIdx);
+            }
+        }
+    }
+
+    // 3. ターン終了
+    actions.emplace_back(search::ActionType::END_TURN);
+    return actions;
+}
+
+// 戦闘中の未観測情報（山札順・未来 RNG）のみを指定シードで再サンプリングする
+inline void determinizeBattleContext(BattleContext &bc, std::uint64_t rngSeed) {
+    std::mt19937_64 rng(rngSeed);
+
+    if (!bc.player.hasRelic<RelicId::FROZEN_EYE>() && bc.cards.drawPile.size() > 1) {
+        std::shuffle(bc.cards.drawPile.begin(), bc.cards.drawPile.end(), rng);
+    }
+
+    bc.aiRng = sts::Random(rng());
+    bc.cardRandomRng = sts::Random(rng());
+    bc.miscRng = sts::Random(rng());
+    bc.monsterHpRng = sts::Random(rng());
+    bc.potionRng = sts::Random(rng());
+    bc.shuffleRng = sts::Random(rng());
+}
+
+// 所持ポーション数を数える
+inline int countPotions(const BattleContext &bc) {
+    int cnt = 0;
+    for (int i = 0; i < bc.potionCapacity; ++i) {
+        if (bc.potions[i] != Potion::EMPTY_POTION_SLOT) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+// 敵の今ターン予定被ダメージ合計を計算する
+inline int calcTotalIncomingDamage(const BattleContext &bc) {
+    int total = 0;
+    for (int i = 0; i < bc.monsters.monsterCount; ++i) {
+        const auto &m = bc.monsters.arr[i];
+        if (m.isDeadOrEscaped() || m.isHalfDead() || !m.isAttacking()) {
+            continue;
+        }
+        const auto info = m.getMoveBaseDamage(bc);
+        total += m.calculateDamageToPlayer(bc, info.damage) * info.attackCount;
+    }
+    return total;
+}
+
+// ターン内重複排除用の軽量盤面ハッシュ
+inline std::uint64_t hashBattleState(const BattleContext &bc) {
+    auto mix = [](std::uint64_t h, std::uint64_t v) -> std::uint64_t {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    };
+
+    std::uint64_t h = 0x123456789abcdef0ULL;
+    h = mix(h, static_cast<std::uint64_t>(bc.outcome));
+    h = mix(h, static_cast<std::uint64_t>(bc.inputState));
+    h = mix(h, static_cast<std::uint64_t>(bc.turn));
+    h = mix(h, static_cast<std::uint64_t>(bc.player.curHp));
+    h = mix(h, static_cast<std::uint64_t>(bc.player.block));
+    h = mix(h, static_cast<std::uint64_t>(bc.player.energy));
+    h = mix(h, static_cast<std::uint64_t>(bc.player.strength + 1000));
+    h = mix(h, static_cast<std::uint64_t>(bc.player.dexterity + 1000));
+    h = mix(h, bc.player.statusBits0);
+    h = mix(h, static_cast<std::uint64_t>(bc.cards.cardsInHand));
+    h = mix(h, static_cast<std::uint64_t>(bc.cards.drawPile.size()));
+    h = mix(h, static_cast<std::uint64_t>(bc.cards.exhaustPile.size()));
+    h = mix(h, static_cast<std::uint64_t>(countPotions(bc)));
+
+    // 手札の順序に依存しない集合ハッシュ（コスト変化・アップグレード含む）
+    std::uint64_t handAcc = 0;
+    for (int i = 0; i < bc.cards.cardsInHand; ++i) {
+        const auto &c = bc.cards.hand[i];
+        const std::uint64_t cid =
+            (static_cast<std::uint64_t>(c.id) << 16) ^
+            (static_cast<std::uint64_t>(c.getUpgradeCount()) << 8) ^
+            (static_cast<std::uint64_t>(c.costForTurn & 0xF) << 4) ^
+            (c.freeToPlayOnce ? 1ULL : 0ULL);
+        handAcc += mix(0x517cc1b727220a95ULL, cid);
+    }
+    h = mix(h, handAcc);
+
+    for (int i = 0; i < bc.monsters.monsterCount; ++i) {
+        const auto &m = bc.monsters.arr[i];
+        h = mix(h, static_cast<std::uint64_t>(m.curHp + 1));
+        h = mix(h, static_cast<std::uint64_t>(m.block));
+        h = mix(h, static_cast<std::uint64_t>(m.vulnerable));
+        h = mix(h, static_cast<std::uint64_t>(m.weak));
+        h = mix(h, static_cast<std::uint64_t>(m.strength + 1000));
+    }
+    return h;
+}
+
+// 戦闘盤面のヒューリスティック評価関数
+// （将来 Phase 2 ではここをニューラルネットの盤面 Value 予測に差し替え可能）
+inline double evaluateBattleState(
+    const BattleContext &bc,
+    int rootHp,
+    int rootPotions,
+    const CombatSearchConfig &cfg,
+    bool midTurn
+) {
+    // ポーション 1 個あたりの温存価値（雑魚戦ほど温存、ボス・心臓ほど惜しまず使用）
+    const double potionValue =
+        cfg.is_heart ? 1.0 :
+        cfg.is_boss  ? 6.0 :
+        cfg.is_elite ? 14.0 : 28.0;
+
+    const int curPotions = countPotions(bc);
+    const double potionScore = (curPotions - rootPotions) * potionValue;
+
+    if (bc.outcome == Outcome::PLAYER_LOSS) {
+        return -10000.0 + bc.turn * 2.0;
+    }
+
+    const double maxHp = std::max(1, bc.player.maxHp);
+    const double hpRatio = static_cast<double>(bc.player.curHp) / maxHp;
+
+    if (bc.outcome == Outcome::PLAYER_VICTORY) {
+        // 勝利時は残 HP を最重視しつつ、ポーション温存と短ターン決着を加点
+        double score = 1500.0
+            + bc.player.curHp * 14.0
+            + hpRatio * 120.0
+            + potionScore
+            - bc.turn * 0.4;
+        // 戦闘終了後の Burning Blood 回復を見込んだ微調整は exitBattle 側だが、残HP単調性で十分
+        return score;
+    }
+
+    // 戦闘継続中
+    double score = 0.0;
+
+    // 1. プレイヤー HP 評価（低 HP 帯は 1 ダメージの重みを上げる）
+    score += bc.player.curHp * 11.0 + hpRatio * 80.0;
+    if (bc.player.curHp < 20) {
+        score -= (20 - bc.player.curHp) * 4.0;
+    }
+    score -= std::max(0, rootHp - bc.player.curHp) * 2.0;
+
+    // 2. 敵の生存数・残 HP・脅威度ペナルティ
+    int aliveMonsters = 0;
+    double enemyThreat = 0.0;
+    for (int i = 0; i < bc.monsters.monsterCount; ++i) {
+        const auto &m = bc.monsters.arr[i];
+        if (m.isDeadOrEscaped() || m.isHalfDead()) {
+            continue;
+        }
+        ++aliveMonsters;
+        // 敵の残 HP（比率と絶対値の両方で削りを評価。瀕死を倒しきるのを強く促進）
+        const double mMax = std::max(1, m.maxHp);
+        const double mRatio = static_cast<double>(m.curHp) / mMax;
+        enemyThreat += m.curHp * 1.15 + m.block * 0.35 + mRatio * 25.0;
+
+        // 敵に付いているデバフの恩恵
+        if (m.vulnerable > 0) {
+            score += std::min(m.vulnerable, 4) * 3.5;
+        }
+        if (m.weak > 0) {
+            score += std::min(m.weak, 4) * 4.0;
+        }
+        // 敵の筋力上昇は脅威
+        if (m.strength > 0) {
+            enemyThreat += m.strength * 4.0;
+        }
+    }
+    score -= enemyThreat;
+    score -= aliveMonsters * 24.0;
+
+    // 3. ターン途中での評価時は未軽減の被ダメージ見込みを減点
+    if (midTurn) {
+        const int incoming = calcTotalIncomingDamage(bc);
+        const int unblocked = std::max(0, incoming - bc.player.block);
+        score -= unblocked * 11.5;
+        // エナジー残余は少しだけ加点（同点ならまだ動ける盤面を優先）
+        score += bc.player.energy * 1.5;
+    }
+
+    // 4. プレイヤーの永続スケーリング・パワー価値（短期探索の近視眼を防ぐ）
+    const int permStr = bc.player.strength - bc.player.getStatus<PlayerStatus::LOSE_STRENGTH>();
+    const int permDex = bc.player.dexterity - bc.player.getStatus<PlayerStatus::LOSE_DEXTERITY>();
+    score += permStr * 9.0;
+    score += permDex * 8.0;
+
+    score += bc.player.getStatus<PlayerStatus::METALLICIZE>() * 7.0;
+    score += bc.player.getStatus<PlayerStatus::PLATED_ARMOR>() * 6.5;
+    score += bc.player.getStatus<PlayerStatus::DEMON_FORM>() * 26.0;
+    score += bc.player.getStatus<PlayerStatus::FEEL_NO_PAIN>() * 11.0;
+    score += bc.player.getStatus<PlayerStatus::DARK_EMBRACE>() * 20.0;
+    score += bc.player.getStatus<PlayerStatus::EVOLVE>() * 14.0;
+    score += bc.player.getStatus<PlayerStatus::FIRE_BREATHING>() * 7.0;
+    score += bc.player.getStatus<PlayerStatus::JUGGERNAUT>() * 9.0;
+    score += bc.player.getStatus<PlayerStatus::BRUTALITY>() * 14.0;
+    score += bc.player.getStatus<PlayerStatus::COMBUST>() * 8.0;
+    score += bc.player.getStatus<PlayerStatus::RUPTURE>() * 10.0;
+    score += bc.player.getStatus<PlayerStatus::BUFFER>() * 18.0;
+    score += bc.player.getStatus<PlayerStatus::INTANGIBLE>() * 25.0;
+    score += bc.player.artifact * 7.0;
+
+    if (bc.player.hasStatus<PlayerStatus::BARRICADE>()) {
+        score += 28.0 + std::min(bc.player.block, 60) * 1.2;
+    }
+    if (bc.player.hasStatus<PlayerStatus::CORRUPTION>()) {
+        score += 28.0;
+    }
+
+    // プレイヤーへのデバフ減点
+    score -= std::min(bc.player.getStatus<PlayerStatus::VULNERABLE>(), 4) * 5.0;
+    score -= std::min(bc.player.getStatus<PlayerStatus::WEAK>(), 4) * 4.5;
+    score -= std::min(bc.player.getStatus<PlayerStatus::FRAIL>(), 4) * 4.5;
+
+    // ポーション温存価値
+    score += potionScore;
+
+    return score;
+}
+
+namespace detail {
+
+struct BeamNode {
+    BattleContext bc;
+    double score = -1e18;
+    std::vector<std::string> pv; // 最初のターンの読み筋のみ記録
+};
+
+// 単一ターン（現在のターンの終了まで、または勝利/敗北まで）をビームサーチで展開し、
+// ターン終了後の上位候補盤面（＋途中勝利盤面）を返す
+inline std::vector<BeamNode> expandSingleTurn(
+    const BeamNode &startNode,
+    int rootHp,
+    int rootPotions,
+    const CombatSearchConfig &cfg,
+    bool recordPv,
+    std::int64_t &nodesExpanded
+) {
+    std::vector<BeamNode> finished;
+    if (startNode.bc.outcome != Outcome::UNDECIDED) {
+        BeamNode done = startNode;
+        done.score = evaluateBattleState(done.bc, rootHp, rootPotions, cfg, false);
+        finished.push_back(std::move(done));
+        return finished;
+    }
+
+    const int startTurn = startNode.bc.turn;
+    std::vector<BeamNode> frontier;
+    frontier.push_back(startNode);
+    std::unordered_set<std::uint64_t> visitedTurnStates;
+    visitedTurnStates.reserve(256);
+    visitedTurnStates.insert(hashBattleState(startNode.bc));
+
+    for (int depth = 0; depth < cfg.max_actions_per_turn && !frontier.empty(); ++depth) {
+        std::vector<BeamNode> nextFrontier;
+        nextFrontier.reserve(frontier.size() * 6);
+
+        for (const auto &node : frontier) {
+            const auto actions = enumerateBattleActions(node.bc);
+            if (actions.empty()) {
+                continue;
+            }
+
+            for (const auto &act : actions) {
+                BeamNode child;
+                child.bc = node.bc;
+                if (recordPv && node.pv.size() < 6) {
+                    child.pv = node.pv;
+                    child.pv.push_back(describeBattleAction(node.bc, act));
+                }
+                act.execute(child.bc);
+                ++nodesExpanded;
+
+                if (child.bc.outcome != Outcome::UNDECIDED ||
+                    child.bc.turn != startTurn ||
+                    act.getActionType() == search::ActionType::END_TURN) {
+                    child.score = evaluateBattleState(child.bc, rootHp, rootPotions, cfg, false);
+                    finished.push_back(std::move(child));
+                    continue;
+                }
+
+                const std::uint64_t h = hashBattleState(child.bc);
+                if (visitedTurnStates.insert(h).second) {
+                    child.score = evaluateBattleState(child.bc, rootHp, rootPotions, cfg, true);
+                    nextFrontier.push_back(std::move(child));
+                }
+            }
+        }
+
+        if (static_cast<int>(nextFrontier.size()) > cfg.intra_turn_beam) {
+            std::partial_sort(
+                nextFrontier.begin(),
+                nextFrontier.begin() + cfg.intra_turn_beam,
+                nextFrontier.end(),
+                [](const BeamNode &a, const BeamNode &b) { return a.score > b.score; }
+            );
+            nextFrontier.resize(cfg.intra_turn_beam);
+        }
+        frontier = std::move(nextFrontier);
+    }
+
+    // 最大行動数に達したフロンティアがあれば強制ターン終了で評価
+    for (auto &node : frontier) {
+        if (node.bc.outcome == Outcome::UNDECIDED && node.bc.inputState == InputState::PLAYER_NORMAL) {
+            search::Action(search::ActionType::END_TURN).execute(node.bc);
+            ++nodesExpanded;
+        }
+        node.score = evaluateBattleState(node.bc, rootHp, rootPotions, cfg, false);
+        finished.push_back(std::move(node));
+    }
+
+    if (finished.empty()) {
+        BeamNode fallback = startNode;
+        fallback.score = evaluateBattleState(fallback.bc, rootHp, rootPotions, cfg, false);
+        finished.push_back(std::move(fallback));
+    }
+
+    // 終了盤面をスコア降順で上位 inter_turn_beam 件に絞る（重複排除あり）
+    std::sort(finished.begin(), finished.end(),
+              [](const BeamNode &a, const BeamNode &b) { return a.score > b.score; });
+
+    std::vector<BeamNode> pruned;
+    pruned.reserve(cfg.inter_turn_beam);
+    std::unordered_set<std::uint64_t> seenEnd;
+    for (auto &n : finished) {
+        const std::uint64_t h = hashBattleState(n.bc);
+        if (seenEnd.insert(h).second) {
+            pruned.push_back(std::move(n));
+            if (static_cast<int>(pruned.size()) >= cfg.inter_turn_beam) {
+                break;
+            }
+        }
+    }
+    return pruned;
+}
+
+// あるルート手適用後の盤面から、複数ターン先読みして最良結果を得る
+struct SubtreeOutcome {
+    double bestScore = -1e18;
+    int finalHp = 0;
+    bool won = false;
+    bool lethalThisTurn = false;
+    std::vector<std::string> pv;
+};
+
+inline SubtreeOutcome evaluateSubtreeMultiTurn(
+    const BattleContext &afterFirstAction,
+    const std::string &firstActionLabel,
+    bool firstActionEndedTurn,
+    int rootTurn,
+    int rootHp,
+    int rootPotions,
+    const CombatSearchConfig &cfg,
+    bool recordPv,
+    std::int64_t &nodesExpanded
+) {
+    SubtreeOutcome res;
+
+    // 1 手目で即終了した場合
+    if (afterFirstAction.outcome != Outcome::UNDECIDED) {
+        res.bestScore = evaluateBattleState(afterFirstAction, rootHp, rootPotions, cfg, false);
+        res.finalHp = afterFirstAction.player.curHp;
+        res.won = (afterFirstAction.outcome == Outcome::PLAYER_VICTORY);
+        res.lethalThisTurn = res.won && (afterFirstAction.turn == rootTurn);
+        if (recordPv) {
+            res.pv.push_back(firstActionLabel);
+        }
+        return res;
+    }
+
+    std::vector<BeamNode> currentBeam;
+    BeamNode initNode;
+    initNode.bc = afterFirstAction;
+    if (recordPv) {
+        initNode.pv.push_back(firstActionLabel);
+    }
+
+    if (firstActionEndedTurn || afterFirstAction.turn != rootTurn) {
+        initNode.score = evaluateBattleState(initNode.bc, rootHp, rootPotions, cfg, false);
+        currentBeam.push_back(std::move(initNode));
+    } else {
+        // まず現在ターンの残りを展開
+        currentBeam = expandSingleTurn(initNode, rootHp, rootPotions, cfg, recordPv, nodesExpanded);
+    }
+
+    // 今ターン中にリーサルできる手があるかチェック
+    for (const auto &n : currentBeam) {
+        if (n.bc.outcome == Outcome::PLAYER_VICTORY && n.bc.turn == rootTurn) {
+            res.lethalThisTurn = true;
+            break;
+        }
+    }
+
+    // 追加の先読みターンを展開（スケーリング・次ターン防御・連続ターン決着を評価）
+    for (int t = 0; t < cfg.lookahead_turns; ++t) {
+        std::vector<BeamNode> nextBeam;
+        for (const auto &n : currentBeam) {
+            if (n.bc.outcome != Outcome::UNDECIDED) {
+                nextBeam.push_back(n);
+                continue;
+            }
+            // 先読み2ターン目以降はビーム幅をやや絞って高速化
+            CombatSearchConfig subCfg = cfg;
+            subCfg.intra_turn_beam = std::max(6, cfg.intra_turn_beam / 2);
+            subCfg.inter_turn_beam = std::max(2, cfg.inter_turn_beam / 2);
+            auto expanded = expandSingleTurn(n, rootHp, rootPotions, subCfg, false, nodesExpanded);
+            for (auto &e : expanded) {
+                // PV は初ターンのものを引き継ぐ
+                if (recordPv) {
+                    e.pv = n.pv;
+                }
+                nextBeam.push_back(std::move(e));
+            }
+        }
+        if (nextBeam.empty()) {
+            break;
+        }
+        std::sort(nextBeam.begin(), nextBeam.end(),
+                  [](const BeamNode &a, const BeamNode &b) { return a.score > b.score; });
+        if (static_cast<int>(nextBeam.size()) > cfg.inter_turn_beam) {
+            nextBeam.resize(cfg.inter_turn_beam);
+        }
+        currentBeam = std::move(nextBeam);
+    }
+
+    const auto &best = currentBeam.front();
+    res.bestScore = best.score;
+    res.finalHp = best.bc.player.curHp;
+    res.won = (best.bc.outcome == Outcome::PLAYER_VICTORY);
+    res.pv = best.pv;
+    return res;
+}
+
+}  // namespace detail
+
+// メインエントリ：不完全情報・複数ターン先読み戦闘探索を実行する
+inline CombatSearchResult searchBattleDeterminized(
+    const BattleContext &rootBc,
+    const CombatSearchConfig &cfg
+) {
+    CombatSearchResult result;
+    result.determinizations = std::max(1, cfg.determinizations);
+
+    const auto rootActions = enumerateBattleActions(rootBc);
+    if (rootActions.empty()) {
+        return result;
+    }
+
+    // 合法手が 1 つだけ（例: End Turn のみ）なら探索不要で即返却
+    if (rootActions.size() == 1) {
+        CandidateEval ce;
+        ce.action_index = 0;
+        ce.bits = rootActions[0].bits;
+        ce.kind = battleActionKind(rootActions[0]);
+        ce.label = describeBattleAction(rootBc, rootActions[0]);
+        ce.expected_hp = static_cast<double>(rootBc.player.curHp);
+        ce.sample_pv = {ce.label};
+        result.candidates.push_back(std::move(ce));
+        result.best_action_index = 0;
+        return result;
+    }
+
+    const int numActions = static_cast<int>(rootActions.size());
+    const int rootHp = rootBc.player.curHp;
+    const int rootPotions = countPotions(rootBc);
+    const int rootTurn = rootBc.turn;
+
+    result.candidates.resize(numActions);
+    for (int i = 0; i < numActions; ++i) {
+        auto &ce = result.candidates[i];
+        ce.action_index = i;
+        ce.bits = rootActions[i].bits;
+        ce.kind = battleActionKind(rootActions[i]);
+        ce.label = describeBattleAction(rootBc, rootActions[i]);
+    }
+
+    std::mt19937_64 masterRng(cfg.rng_seed);
+    std::vector<double> bestWorldScore(numActions, -1e18);
+
+    const int D = result.determinizations;
+    for (int w = 0; w < D; ++w) {
+        BattleContext worldBc = rootBc;
+        determinizeBattleContext(worldBc, masterRng());
+
+        for (int i = 0; i < numActions; ++i) {
+            const auto &act = rootActions[i];
+            BattleContext after = worldBc;
+            act.execute(after);
+            ++result.nodes_expanded;
+
+            const bool endedTurn = (act.getActionType() == search::ActionType::END_TURN);
+            const auto sub = detail::evaluateSubtreeMultiTurn(
+                after,
+                result.candidates[i].label,
+                endedTurn,
+                rootTurn,
+                rootHp,
+                rootPotions,
+                cfg,
+                true,
+                result.nodes_expanded
+            );
+
+            auto &ce = result.candidates[i];
+            ce.mean_score += sub.bestScore;
+            ce.expected_hp += static_cast<double>(sub.finalHp);
+            ce.expected_damage += static_cast<double>(std::max(0, rootHp - sub.finalHp));
+            ce.win_rate += sub.won ? 1.0 : 0.0;
+            ce.lethal_rate += sub.lethalThisTurn ? 1.0 : 0.0;
+
+            if (w == 0 || sub.bestScore > bestWorldScore[i]) {
+                bestWorldScore[i] = sub.bestScore;
+                ce.sample_pv = sub.pv;
+            }
+        }
+    }
+
+    const double invD = 1.0 / static_cast<double>(D);
+    for (auto &ce : result.candidates) {
+        ce.mean_score *= invD;
+        ce.expected_hp *= invD;
+        ce.expected_damage *= invD;
+        ce.win_rate *= invD;
+        ce.lethal_rate *= invD;
+    }
+
+    std::sort(result.candidates.begin(), result.candidates.end(),
+              [](const CandidateEval &a, const CandidateEval &b) {
+                  return a.mean_score > b.mean_score;
+              });
+
+    result.best_action_index = result.candidates.front().action_index;
+    return result;
+}
+
+}  // namespace spire
