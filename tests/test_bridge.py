@@ -628,3 +628,123 @@ def test_live_sim_and_comm_web_router_endpoints() -> None:
     assert status == 200
     assert json.loads(auto_raw.decode("utf-8"))["meta"]["autoplay"] is True
     assert comm_state.pop_pending_command(timeout=0.1) == "CHOOSE 0"
+
+
+def test_comm_trace_logger_and_analyzer(tmp_path) -> None:
+    """実機 JSON トレース記録器と自動診断・リプレイ解析スクリプトが一貫動作すること。"""
+    import importlib.util
+    from pathlib import Path
+
+    from spire_ai.bridge.trace_logger import CommTraceLogger
+
+    trace_dir = tmp_path / "traces"
+    logger = CommTraceLogger(trace_dir=trace_dir, enabled=True, max_files=2, session_tag="test01")
+    assert logger.path is not None and logger.path.exists()
+
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=2, search_lookahead=1)
+
+    valid_battle = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1,
+            "floor": 1,
+            "ascension_level": 20,
+            "current_hp": 60,
+            "max_hp": 75,
+            "gold": 99,
+            "room_type": "MonsterRoom",
+            "screen_type": "NONE",
+            "keys": {},
+            "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "バーニングブラッド", "counter": -1}],
+            "potions": [],
+            "combat_state": {
+                "turn": 1,
+                "player": {"current_hp": 60, "max_hp": 75, "energy": 3, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Bash", "name": "強打", "upgrades": 0, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                ],
+                "draw_pile": [{"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1}],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "JawWorm",
+                        "name": "デカアゴムシ",
+                        "current_hp": 16,
+                        "max_hp": 44,
+                        "block": 0,
+                        "is_gone": False,
+                        "half_dead": False,
+                        "intent": "ATTACK",
+                        "move_base_damage": 12,
+                        "move_adjusted_damage": 12,
+                        "move_hits": 1,
+                        "powers": [],
+                    }
+                ],
+            },
+        },
+    }
+
+    # 1. C++ 先読み成功ケース
+    adv_battle = advisor.advise(valid_battle)
+    logger.record_state(
+        msg_num=1,
+        raw_msg=valid_battle,
+        advice=adv_battle,
+        elapsed_ms=12.5,
+        sent_command=adv_battle.best_command,
+        send_source="autoplay",
+        fallback_reason=advisor.last_fallback_reason,
+    )
+
+    # 2. 未知カードによる簡易フォールバックケース
+    unknown_battle = json.loads(json.dumps(valid_battle))
+    unknown_battle["game_state"]["combat_state"]["hand"][0]["id"] = "ModCustomCardXYZ"
+    adv_fb = advisor.advise(unknown_battle)
+    logger.record_state(
+        msg_num=2,
+        raw_msg=unknown_battle,
+        advice=adv_fb,
+        elapsed_ms=1.2,
+        sent_command=None,
+        fallback_reason=advisor.last_fallback_reason,
+    )
+
+    # 3. UI 経由コマンド & パースエラー記録
+    logger.record_ui_command("PLAY 2 0", adv_battle)
+    logger.record_parse_error("{broken json", "Expecting property name")
+    logger.close()
+
+    # analyze_comm_trace.py をロードして診断＋リプレイ検証
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "analyze_comm_trace.py"
+    spec = importlib.util.spec_from_file_location("analyze_comm_trace", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    recs = mod.load_trace_records(logger.path)
+    assert len(recs) == 4
+    assert recs[0]["raw_msg"]["game_state"]["floor"] == 1
+    assert recs[0]["used_cpp_search"] is True
+    assert recs[1]["used_cpp_search"] is False
+    assert "ModCustomCardXYZ" in str(recs[1]["fallback_note"])
+
+    summary = mod.analyze_trace(recs, replay=True, checkpoint=None)
+    assert summary["state_records"] == 2
+    assert summary["ui_commands"] == 1
+    assert summary["cpp_search_count"] == 1
+    assert summary["fallback_count"] == 1
+    assert len(summary["errors"]) == 1
+    assert isinstance(summary["replay_diffs"], list)
+
+    # ローテーション確認（max_files=2 なので 3 個作ったら 2 個だけ残る）
+    l2 = CommTraceLogger(trace_dir=trace_dir, enabled=True, max_files=2, session_tag="test02")
+    l2.close()
+    l3 = CommTraceLogger(trace_dir=trace_dir, enabled=True, max_files=2, session_tag="test03")
+    l3.close()
+    assert len(list(trace_dir.glob("comm_trace_*.jsonl"))) == 2

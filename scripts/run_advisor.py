@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 import sys
 import threading
+import time
 import traceback
 import webbrowser
 
@@ -28,6 +29,7 @@ if str(SRC_DIR) not in sys.path:
 
 from spire_ai.bridge.comm_advisor import CommAdvisor
 from spire_ai.bridge.sim_session import LiveSimSession
+from spire_ai.bridge.trace_logger import CommTraceLogger
 from spire_ai.bridge.web_server import CommSharedState, create_advisor_server
 from spire_ai.nn.inference import OracleEvaluator
 
@@ -96,6 +98,13 @@ def run_comm_mode(args: argparse.Namespace) -> None:
     logger.info("=== Spire Oracle CommunicationMod Bridge 起動 ===")
     logger.info("cwd=%s, python=%s, port=%s", Path.cwd(), sys.executable, args.port)
 
+    trace_dir = Path(args.trace_dir)
+    if not trace_dir.is_absolute():
+        trace_dir = REPO_ROOT / trace_dir
+    trace_logger = CommTraceLogger(trace_dir=trace_dir, enabled=(not args.no_trace))
+    if trace_logger.path is not None:
+        logger.info("実機トレースログ出力先: %s", trace_logger.path)
+
     try:
         ckpt = _resolve_checkpoint(args.checkpoint)
         evaluator = OracleEvaluator.from_checkpoint(ckpt, device="cpu") if ckpt.exists() else None
@@ -132,6 +141,7 @@ def run_comm_mode(args: argparse.Namespace) -> None:
                 cmd = shared.pop_pending_command(timeout=0.1)
                 if cmd:
                     shared.record_sent_command(cmd, shared.latest_advice)
+                    trace_logger.record_ui_command(cmd, shared.latest_advice)
                     send_comm_line(cmd)
                     logger.info("UI経由送信コマンド: %s", cmd)
 
@@ -147,14 +157,26 @@ def run_comm_mode(args: argparse.Namespace) -> None:
                 msg = json.loads(line)
             except json.JSONDecodeError as exc:
                 logger.warning("JSON パース失敗: %s", exc)
+                trace_logger.record_parse_error(line, str(exc))
                 continue
 
             msg_count += 1
+            t0 = time.perf_counter()
             try:
                 advice = advisor.advise(msg)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 shared.update_advice(advice)
             except Exception:
-                logger.error("msg#%d 解析中にエラー（継続します）:\n%s", msg_count, traceback.format_exc())
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                tb = traceback.format_exc()
+                logger.error("msg#%d 解析中にエラー（継続します）:\n%s", msg_count, tb)
+                trace_logger.record_state(
+                    msg_num=msg_count,
+                    raw_msg=msg,
+                    advice=None,
+                    elapsed_ms=elapsed_ms,
+                    error=tb,
+                )
                 continue
 
             if msg_count <= 5 or msg_count % 20 == 0:
@@ -168,18 +190,30 @@ def run_comm_mode(args: argparse.Namespace) -> None:
                 )
 
             ready_for_cmd = bool(msg.get("ready_for_command", False))
-            if not ready_for_cmd:
-                continue
+            sent_cmd: str | None = None
+            send_src: str | None = None
+            if ready_for_cmd and shared.autoplay and advice.best_command:
+                sent_cmd = advice.best_command
+                send_src = "autoplay"
+                shared.record_sent_command(sent_cmd, advice)
+                send_comm_line(sent_cmd)
+                logger.info("自動プレイ送信コマンド: %s", sent_cmd)
 
-            if shared.autoplay and advice.best_command:
-                shared.record_sent_command(advice.best_command, advice)
-                send_comm_line(advice.best_command)
-                logger.info("自動プレイ送信コマンド: %s", advice.best_command)
+            trace_logger.record_state(
+                msg_num=msg_count,
+                raw_msg=msg,
+                advice=advice,
+                elapsed_ms=elapsed_ms,
+                sent_command=sent_cmd,
+                send_source=send_src,
+                fallback_reason=advisor.last_fallback_reason,
+            )
     except Exception:
         logger.error("致命的エラーが発生しました:\n%s", traceback.format_exc())
         raise
     finally:
         logger.info("CommunicationMod Bridge 終了")
+        trace_logger.close()
         try:
             stop_event.set()
             server.shutdown()
@@ -200,6 +234,8 @@ def main() -> None:
     parser.add_argument("--det", type=int, default=6, help="[sim] 戦闘決定化ワールド数")
     parser.add_argument("--lookahead", type=int, default=1, help="[sim] 先読みターン数")
     parser.add_argument("--autoplay", action="store_true", help="[comm] 起動時から自動プレイを有効化")
+    parser.add_argument("--trace-dir", type=str, default="logs/traces", help="[comm] 実機トレース JSONL の保存ディレクトリ")
+    parser.add_argument("--no-trace", action="store_true", help="[comm] 実機トレース JSONL 出力を無効化")
     parser.add_argument("--no-browser", action="store_true", help="起動時にブラウザを自動で開かない")
     args = parser.parse_args()
 

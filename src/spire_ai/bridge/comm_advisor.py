@@ -83,9 +83,11 @@ class CommAdvisor:
         self._skipped_card_reward_floor: int | None = None
         self._visited_shop_floor: int | None = None
         self._search_step_counter: int = 0
+        self.last_fallback_reason: str | None = None
 
     def advise(self, comm_msg: dict[str, Any]) -> OracleAdvice:
         """CommunicationMod JSON を受け取り、推奨手ランキングと NN 予測を返す。"""
+        self.last_fallback_reason = None
         state, comm_actions = parse_comm_message(comm_msg)
         if not state.get("in_game", False):
             return OracleAdvice(
@@ -302,6 +304,7 @@ class CommAdvisor:
                 rng_seed=(42 + self._search_step_counter * 7919) & 0xFFFFFFFFFFFFFFFF,
             )
         except Exception as exc:
+            self.last_fallback_reason = str(exc)
             logger.info("C++ 戦闘探索スキップ（簡易評価へフォールバック）: %s", exc)
             return None
 
