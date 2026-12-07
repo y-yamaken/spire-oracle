@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+import logging
 from typing import Any
 
-from spire_ai.bridge.comm_parser import CommAction, parse_comm_message
+from spire_ai import spire_core
+from spire_ai.bridge.comm_parser import CommAction, build_battle_snapshot, parse_comm_message
 from spire_ai.env import LegalAction
 from spire_ai.macro import CARD_BASE_SCORE, MacroStrategy, score_card_for_deck
 from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
+
+logger = logging.getLogger("spire_oracle.comm")
 
 
 @dataclass
@@ -67,11 +71,18 @@ class CommAdvisor:
         self,
         evaluator: OracleEvaluator | None = None,
         target_heart: bool = True,
+        use_cpp_search: bool = True,
+        search_det: int = 8,
+        search_lookahead: int = 1,
     ) -> None:
         self.evaluator = evaluator
         self.macro = MacroStrategy(target_heart=target_heart)
+        self.use_cpp_search = use_cpp_search
+        self.search_det = search_det
+        self.search_lookahead = search_lookahead
         self._skipped_card_reward_floor: int | None = None
         self._visited_shop_floor: int | None = None
+        self._search_step_counter: int = 0
 
     def advise(self, comm_msg: dict[str, Any]) -> OracleAdvice:
         """CommunicationMod JSON を受け取り、推奨手ランキングと NN 予測を返す。"""
@@ -106,7 +117,7 @@ class CommAdvisor:
         )
 
         if state["in_battle"]:
-            candidates = self._rank_battle_actions(state, comm_actions)
+            candidates = self._rank_battle_actions(state, comm_actions, comm_msg)
         else:
             candidates = self._rank_macro_actions(state, comm_actions, base_pred)
 
@@ -248,10 +259,109 @@ class CommAdvisor:
         self,
         state: dict[str, Any],
         comm_actions: list[CommAction],
+        comm_msg: dict[str, Any] | None = None,
     ) -> list[AdviceCandidate]:
-        """実ゲームの戦闘手札・敵意図から戦術優先度（リーサル・防御・パワー・脆弱）を計算する。"""
+        """戦闘中の行動ランキングを算出する（まず C++ 不完全情報先読み探索を試し、未対応時のみ簡易評価へフォールバック）。"""
         if not comm_actions:
             return []
+
+        # 1. C++ 不完全情報・複数ターン先読み探索（combat_search.hpp）の実行を試みる
+        if self.use_cpp_search and comm_msg is not None:
+            cpp_cands = self._try_cpp_battle_search(state, comm_actions, comm_msg)
+            if cpp_cands:
+                return cpp_cands
+
+        # 2. フォールバック（HAND_SELECT や未対応カード・敵の場合の簡易戦術評価）
+        return self._rank_battle_fallback(state, comm_actions)
+
+    def _try_cpp_battle_search(
+        self,
+        state: dict[str, Any],
+        comm_actions: list[CommAction],
+        comm_msg: dict[str, Any],
+    ) -> list[AdviceCandidate] | None:
+        snapshot = build_battle_snapshot(comm_msg)
+        if snapshot is None:
+            return None
+
+        # CommunicationMod が現在許可しているコマンドへの逆引きマップ
+        cmd_to_action = {a.command: a for a in comm_actions}
+        is_boss = bool(snapshot.get("is_boss") or snapshot.get("is_heart"))
+        det = max(self.search_det, 12) if is_boss else self.search_det
+        lookahead = max(self.search_lookahead, 2) if is_boss else self.search_lookahead
+        self._search_step_counter += 1
+
+        try:
+            res = spire_core.search_battle_snapshot(
+                snapshot=snapshot,
+                determinizations=det,
+                lookahead_turns=lookahead,
+                intra_turn_beam=16,
+                inter_turn_beam=4,
+                max_actions_per_turn=14,
+                rng_seed=(42 + self._search_step_counter * 7919) & 0xFFFFFFFFFFFFFFFF,
+            )
+        except Exception as exc:
+            logger.info("C++ 戦闘探索スキップ（簡易評価へフォールバック）: %s", exc)
+            return None
+
+        mapped: list[AdviceCandidate] = []
+        seen_cmds: set[str] = set()
+
+        for c in res.candidates:
+            cmd: str | None = None
+            if c.kind == "END_TURN":
+                cmd = "END"
+            elif c.kind == "CARD":
+                # ターゲット付き・なしの両方を照合
+                cand_t = f"PLAY {c.source_idx + 1} {c.target_idx}"
+                cand_nt = f"PLAY {c.source_idx + 1}"
+                if cand_t in cmd_to_action:
+                    cmd = cand_t
+                elif cand_nt in cmd_to_action:
+                    cmd = cand_nt
+            elif c.kind == "POTION":
+                cand_t = f"POTION use {c.source_idx} {c.target_idx}"
+                cand_nt = f"POTION use {c.source_idx}"
+                if cand_t in cmd_to_action:
+                    cmd = cand_t
+                elif cand_nt in cmd_to_action:
+                    cmd = cand_nt
+
+            if cmd is None or cmd not in cmd_to_action or cmd in seen_cmds:
+                continue
+            seen_cmds.add(cmd)
+            act = cmd_to_action[cmd]
+
+            reason = (
+                f"[C++先読み {res.nodes_expanded:,}ノード] "
+                f"期待残HP {c.expected_hp:.1f} / 期待被ダメ {c.expected_damage:.1f} / "
+                f"勝率 {c.win_rate * 100:.0f}% / リーサル {c.lethal_rate * 100:.0f}%"
+            )
+            mapped.append(
+                AdviceCandidate(
+                    rank=len(mapped) + 1,
+                    action_index=act.index,
+                    command=act.command,
+                    label=act.label,
+                    score=round(float(c.mean_score), 2),
+                    reason=reason,
+                    expected_hp=round(float(c.expected_hp), 2),
+                    win_rate=round(float(c.win_rate), 3),
+                    pv=[str(s) for s in c.sample_pv],
+                )
+            )
+            if len(mapped) >= 8:
+                break
+
+        return mapped if mapped else None
+
+    def _rank_battle_fallback(
+        self,
+        state: dict[str, Any],
+        comm_actions: list[CommAction],
+    ) -> list[AdviceCandidate]:
+        """フォールバック用の簡易戦闘戦術評価。"""
 
         battle = state["battle"]
         incoming = int(battle.get("total_incoming_damage", 0))
@@ -263,7 +373,34 @@ class CommAdvisor:
         has_enrage_enemy = any(m.get("enrage", 0) > 0 for m in monsters)
 
         scored: list[tuple[float, CommAction, str]] = []
+        has_hand_select = any(a.kind == "HAND_SELECT" for a in comm_actions)
         for a in comm_actions:
+            if a.kind == "HAND_SELECT":
+                cname = str(a.meta.get("canonical_name", a.meta.get("card_name", "")))
+                ctype = str(a.meta.get("card_type", ""))
+                ethereal = bool(a.meta.get("ethereal", False))
+                if ctype == "STATUS" and not ethereal:
+                    scored.append((170.0, a, "状態異常（非エセリアル）を優先選択"))
+                elif ctype == "CURSE" and not ethereal and cname != "Ascender's Bane":
+                    scored.append((165.0, a, "呪いを優先選択"))
+                elif cname == "Strike":
+                    scored.append((115.0, a, "初期ストライクを処理"))
+                elif cname == "Defend":
+                    scored.append((95.0, a, "初期防御を処理"))
+                elif ethereal or cname == "Ascender's Bane":
+                    scored.append((45.0, a, "エセリアルはターン終了時自動廃棄"))
+                else:
+                    base_c = CARD_BASE_SCORE.get(cname, 55.0)
+                    scored.append((max(10.0, 110.0 - base_c), a, f"カード重要度逆順 ({cname})"))
+                continue
+
+            if a.kind == "CONFIRM":
+                if has_hand_select:
+                    # 任意枚数選択（エリクサー等）では、捨てたい不要カードを選び終えた後に確定する
+                    scored.append((90.0, a, "不要カードの選択完了後に確定 (CONFIRM)"))
+                else:
+                    scored.append((200.0, a, "手札選択を確定 (CONFIRM)"))
+                continue
             if a.kind == "END_TURN":
                 sc = -5.0 if unblocked > 0 else 10.0
                 rsn = "残行動がなければターン終了" if unblocked == 0 else f"未軽減被ダメ {unblocked} あり"
@@ -340,10 +477,6 @@ class CommAdvisor:
                     reasons.append("0コスト")
 
                 scored.append((sc, a, " / ".join(reasons) if reasons else "戦術基本評価"))
-                continue
-
-            if a.kind == "CONFIRM":
-                scored.append((200.0, a, "手札選択を確定 (CONFIRM)"))
                 continue
 
             scored.append((50.0, a, "選択アクション"))

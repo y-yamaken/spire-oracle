@@ -316,6 +316,221 @@ def test_comm_parser_and_advisor_battle_and_reward() -> None:
     assert "DP先読み" in adv_map.candidates[0].reason
 
 
+def test_cpp_snapshot_search_lethal_order_potion_and_targeting() -> None:
+    """実ゲーム JSON から C++ 先読み探索が『脆弱→攻撃リーサル＋ポーション温存』と『最適ターゲット選択』を解けること。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=1)
+
+    # シナリオ A: JawWorm HP16(攻撃12) に対し、Bash(8+脆弱)->Strike(9)=17 で Fire Potion を温存して無傷リーサル
+    lethal_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "potion", "end"],
+        "game_state": {
+            "act": 1,
+            "floor": 1,
+            "ascension_level": 20,
+            "current_hp": 60,
+            "max_hp": 75,
+            "gold": 99,
+            "room_type": "MonsterRoom",
+            "screen_type": "NONE",
+            "keys": {},
+            "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "バーニングブラッド"}],
+            "potions": [
+                {"id": "Fire Potion", "name": "炎のポーション", "can_use": True, "requires_target": True},
+                {"id": "Potion Slot", "name": "Potion Slot", "can_use": False, "requires_target": False},
+            ],
+            "combat_state": {
+                "turn": 1,
+                "player": {"current_hp": 60, "max_hp": 75, "energy": 3, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Bash", "name": "強打", "upgrades": 0, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                ],
+                "draw_pile": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                ],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "JawWorm",
+                        "name": "ジョーワーム",
+                        "current_hp": 16,
+                        "max_hp": 44,
+                        "block": 0,
+                        "is_gone": False,
+                        "half_dead": False,
+                        "intent": "ATTACK",
+                        "move_base_damage": 12,
+                        "move_adjusted_damage": 12,
+                        "move_hits": 1,
+                        "powers": [],
+                    }
+                ],
+            },
+        },
+    }
+    adv_a = advisor.advise(lethal_msg)
+    assert "[C++先読み" in adv_a.candidates[0].reason
+    # Strike先行(PLAY 1 0) や Fire Potion(POTION use 0 0) ではなく、Bash先行(PLAY 2 0) を最善に選ぶ
+    assert adv_a.best_command == "PLAY 2 0"
+    assert adv_a.candidates[0].win_rate == 1.0
+    assert len(adv_a.candidates[0].pv) >= 2
+
+    # シナリオ B: 複数敵 (0: Cultist 非攻撃 HP48, 1: Red Louse 攻撃7 HP6) -> 敵1撃破(PLAY 1 1)を選ぶ
+    target_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1,
+            "floor": 3,
+            "ascension_level": 20,
+            "current_hp": 50,
+            "max_hp": 75,
+            "gold": 99,
+            "room_type": "MonsterRoom",
+            "screen_type": "NONE",
+            "keys": {},
+            "deck": [],
+            "relics": [],
+            "potions": [],
+            "combat_state": {
+                "turn": 1,
+                "player": {"current_hp": 50, "max_hp": 75, "energy": 1, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                ],
+                "draw_pile": [{"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1}],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "Cultist",
+                        "name": "狂信者",
+                        "current_hp": 48,
+                        "max_hp": 50,
+                        "block": 0,
+                        "is_gone": False,
+                        "half_dead": False,
+                        "intent": "BUFF",
+                        "move_base_damage": 0,
+                        "move_hits": 0,
+                        "powers": [],
+                    },
+                    {
+                        "id": "FuzzyLouseNormal",
+                        "name": "赤いシラミ",
+                        "current_hp": 6,
+                        "max_hp": 14,
+                        "block": 0,
+                        "is_gone": False,
+                        "half_dead": False,
+                        "intent": "ATTACK",
+                        "move_base_damage": 7,
+                        "move_adjusted_damage": 7,
+                        "move_hits": 1,
+                        "powers": [],
+                    },
+                ],
+            },
+        },
+    }
+    adv_b = advisor.advise(target_msg)
+    assert "[C++先読み" in adv_b.candidates[0].reason
+    assert adv_b.best_command == "PLAY 1 1"
+
+    # シナリオ C: 未知の Mod カードが手札にあってもクラッシュせず簡易評価へフォールバックすること
+    unknown_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1,
+            "floor": 1,
+            "ascension_level": 0,
+            "current_hp": 70,
+            "max_hp": 80,
+            "gold": 99,
+            "room_type": "MonsterRoom",
+            "screen_type": "NONE",
+            "keys": {},
+            "deck": [],
+            "relics": [],
+            "potions": [],
+            "combat_state": {
+                "turn": 1,
+                "player": {"current_hp": 70, "max_hp": 80, "energy": 3, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "ModdedUnknownCard", "name": "謎カード", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                ],
+                "draw_pile": [],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {"id": "JawWorm", "name": "ジョーワーム", "current_hp": 40, "max_hp": 44, "block": 0, "is_gone": False, "half_dead": False, "intent": "ATTACK", "move_base_damage": 11, "move_hits": 1, "powers": []}
+                ],
+            },
+        },
+    }
+    adv_c = advisor.advise(unknown_msg)
+    assert adv_c.best_command is not None
+
+    # シナリオ D: エリクサー後の HAND_SELECT（任意枚数）で、非エセリアル状態異常/Strikeを選び、エセリアルや強カードのみなら CONFIRM する
+    elixir_hs = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "confirm"],
+        "game_state": {
+            "act": 1,
+            "floor": 16,
+            "ascension_level": 20,
+            "current_hp": 50,
+            "max_hp": 75,
+            "gold": 99,
+            "room_type": "MonsterRoomBoss",
+            "screen_type": "HAND_SELECT",
+            "choice_list": ["火傷", "アセンダーの災厄", "堕落"],
+            "screen_state": {
+                "selected": [],
+                "max_cards": 10,
+                "can_pick_zero": True,
+                "hand": [
+                    {"id": "Burn", "name": "火傷", "type": "STATUS", "ethereal": False},
+                    {"id": "AscendersBane", "name": "アセンダーの災厄", "type": "CURSE", "ethereal": True},
+                    {"id": "Corruption", "name": "堕落", "type": "POWER", "ethereal": False},
+                ],
+            },
+            "keys": {},
+            "deck": [],
+            "relics": [],
+            "potions": [],
+            "combat_state": {
+                "turn": 2,
+                "player": {"current_hp": 50, "max_hp": 75, "energy": 3, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Burn", "name": "火傷", "type": "STATUS", "ethereal": False},
+                    {"id": "AscendersBane", "name": "アセンダーの災厄", "type": "CURSE", "ethereal": True},
+                    {"id": "Corruption", "name": "堕落", "type": "POWER", "ethereal": False},
+                ],
+                "monsters": [{"id": "Hexaghost", "name": "ヘクサゴースト", "current_hp": 200, "max_hp": 264, "block": 0, "is_gone": False, "half_dead": False, "intent": "ATTACK", "move_base_damage": 6, "move_hits": 2, "powers": []}],
+            },
+        },
+    }
+    adv_d1 = advisor.advise(elixir_hs)
+    assert adv_d1.best_command == "CHOOSE 0"  # 火傷を廃棄対象に選ぶ
+
+    # 火傷を選び終えて残りがアセンダーの災厄(エセリアル)と堕落だけなら CONFIRM で確定
+    elixir_hs["game_state"]["choice_list"] = ["アセンダーの災厄", "堕落"]
+    elixir_hs["game_state"]["screen_state"]["hand"] = elixir_hs["game_state"]["screen_state"]["hand"][1:]
+    adv_d2 = advisor.advise(elixir_hs)
+    assert adv_d2.best_command == "CONFIRM"
+
+
 def test_live_sim_and_comm_web_router_endpoints() -> None:
     """LIVE SIM / STEAM COMM 参謀ルーターの全エンドポイントが正しく応答すること。"""
     session = LiveSimSession(

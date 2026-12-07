@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "battle_snapshot.hpp"
 #include "combat_search.hpp"
 
 #include "combat/BattleContext.h"
@@ -714,10 +715,141 @@ private:
     }
 };
 
+// Python 辞書（CommunicationMod 戦闘スナップショット）から BattleContext を復元して C++ 先読み探索を実行する
+static CombatSearchResult searchBattleSnapshotPy(
+    const py::dict &snapDict,
+    int determinizations = 8,
+    int lookahead_turns = 1,
+    int intra_turn_beam = 16,
+    int inter_turn_beam = 4,
+    int max_actions_per_turn = 14,
+    std::uint64_t rng_seed = 42
+) {
+    auto getInt = [&](const py::dict &d, const char *k, int defVal) -> int {
+        return d.contains(k) && !d[k].is_none() ? d[k].cast<int>() : defVal;
+    };
+    auto getBool = [&](const py::dict &d, const char *k, bool defVal) -> bool {
+        return d.contains(k) && !d[k].is_none() ? d[k].cast<bool>() : defVal;
+    };
+    auto getStr = [&](const py::dict &d, const char *k, const std::string &defVal = "") -> std::string {
+        return d.contains(k) && !d[k].is_none() ? d[k].cast<std::string>() : defVal;
+    };
+
+    auto parseCards = [&](const py::dict &d, const char *k) -> std::vector<SnapshotCard> {
+        std::vector<SnapshotCard> out;
+        if (!d.contains(k) || d[k].is_none()) return out;
+        for (const auto &item : d[k].cast<py::list>()) {
+            const auto cd = item.cast<py::dict>();
+            SnapshotCard sc;
+            sc.id = getStr(cd, "id");
+            sc.upgrades = getInt(cd, "upgrades", 0);
+            sc.cost = getInt(cd, "cost", 1);
+            sc.cost_for_turn = getInt(cd, "cost_for_turn", sc.cost);
+            sc.free_to_play_once = getBool(cd, "free_to_play_once", false);
+            sc.misc = getInt(cd, "misc", 0);
+            out.push_back(std::move(sc));
+        }
+        return out;
+    };
+
+    auto parsePowers = [&](const py::dict &d, const char *k) -> std::vector<SnapshotPower> {
+        std::vector<SnapshotPower> out;
+        if (!d.contains(k) || d[k].is_none()) return out;
+        for (const auto &item : d[k].cast<py::list>()) {
+            const auto pd = item.cast<py::dict>();
+            SnapshotPower pw;
+            pw.id = getStr(pd, "id");
+            pw.amount = getInt(pd, "amount", 0);
+            out.push_back(std::move(pw));
+        }
+        return out;
+    };
+
+    BattleSnapshotInput snap;
+    snap.ascension = getInt(snapDict, "ascension", 0);
+    snap.floor_num = getInt(snapDict, "floor_num", 1);
+    snap.turn = getInt(snapDict, "turn", 1);
+    snap.is_elite = getBool(snapDict, "is_elite", false);
+    snap.is_boss = getBool(snapDict, "is_boss", false);
+    snap.is_heart = getBool(snapDict, "is_heart", false);
+
+    snap.cur_hp = getInt(snapDict, "cur_hp", 80);
+    snap.max_hp = getInt(snapDict, "max_hp", 80);
+    snap.gold = getInt(snapDict, "gold", 99);
+    snap.energy = getInt(snapDict, "energy", 3);
+    snap.energy_per_turn = getInt(snapDict, "energy_per_turn", 3);
+    snap.block = getInt(snapDict, "block", 0);
+
+    snap.player_powers = parsePowers(snapDict, "player_powers");
+    if (snapDict.contains("relic_ids") && !snapDict["relic_ids"].is_none()) {
+        for (const auto &item : snapDict["relic_ids"].cast<py::list>()) {
+            snap.relic_ids.push_back(item.cast<std::string>());
+        }
+    }
+    if (snapDict.contains("potion_ids") && !snapDict["potion_ids"].is_none()) {
+        for (const auto &item : snapDict["potion_ids"].cast<py::list>()) {
+            snap.potion_ids.push_back(item.cast<std::string>());
+        }
+    }
+
+    snap.hand = parseCards(snapDict, "hand");
+    snap.draw_pile = parseCards(snapDict, "draw_pile");
+    snap.discard_pile = parseCards(snapDict, "discard_pile");
+    snap.exhaust_pile = parseCards(snapDict, "exhaust_pile");
+
+    if (snapDict.contains("monsters") && !snapDict["monsters"].is_none()) {
+        for (const auto &item : snapDict["monsters"].cast<py::list>()) {
+            const auto md = item.cast<py::dict>();
+            SnapshotMonster sm;
+            sm.id = getStr(md, "id");
+            sm.cur_hp = getInt(md, "cur_hp", 0);
+            sm.max_hp = getInt(md, "max_hp", 1);
+            sm.block = getInt(md, "block", 0);
+            sm.alive = getBool(md, "alive", true);
+            sm.half_dead = getBool(md, "half_dead", false);
+            sm.is_attacking = getBool(md, "is_attacking", false);
+            sm.move_base_damage = getInt(md, "move_base_damage", 0);
+            sm.move_hits = getInt(md, "move_hits", 1);
+            sm.powers = parsePowers(md, "powers");
+            snap.monsters.push_back(std::move(sm));
+        }
+    }
+
+    BattleContext bc;
+    std::string errMsg;
+    if (!buildBattleContextFromSnapshot(snap, bc, errMsg)) {
+        throw std::runtime_error("戦闘スナップショット復元失敗: " + errMsg);
+    }
+
+    CombatSearchConfig cfg;
+    cfg.determinizations = determinizations;
+    cfg.lookahead_turns = lookahead_turns;
+    cfg.intra_turn_beam = intra_turn_beam;
+    cfg.inter_turn_beam = inter_turn_beam;
+    cfg.max_actions_per_turn = max_actions_per_turn;
+    cfg.is_elite = snap.is_elite;
+    cfg.is_boss = snap.is_boss;
+    cfg.is_heart = snap.is_heart;
+    cfg.rng_seed = rng_seed;
+
+    py::gil_scoped_release release;
+    return searchBattleDeterminized(bc, cfg);
+}
+
 }  // namespace spire
 
 PYBIND11_MODULE(spire_core, m) {
     m.doc() = "Slay the Spire 高速 C++ シミュレーター & 戦闘探索拡張 (sts_lightspeed ベース)";
+
+    m.def("search_battle_snapshot", &spire::searchBattleSnapshotPy,
+          py::arg("snapshot"),
+          py::arg("determinizations") = 8,
+          py::arg("lookahead_turns") = 1,
+          py::arg("intra_turn_beam") = 16,
+          py::arg("inter_turn_beam") = 4,
+          py::arg("max_actions_per_turn") = 14,
+          py::arg("rng_seed") = 42,
+          "実ゲーム（CommunicationMod）戦闘スナップショットから C++ 先読み探索を実行する");
 
     py::class_<spire::ActionInfo>(m, "ActionInfo")
         .def_readonly("index", &spire::ActionInfo::index)
@@ -733,6 +865,8 @@ PYBIND11_MODULE(spire_core, m) {
         .def_readonly("action_index", &spire::CandidateEval::action_index)
         .def_readonly("bits", &spire::CandidateEval::bits)
         .def_readonly("kind", &spire::CandidateEval::kind)
+        .def_readonly("source_idx", &spire::CandidateEval::source_idx)
+        .def_readonly("target_idx", &spire::CandidateEval::target_idx)
         .def_readonly("label", &spire::CandidateEval::label)
         .def_readonly("mean_score", &spire::CandidateEval::mean_score)
         .def_readonly("expected_hp", &spire::CandidateEval::expected_hp)

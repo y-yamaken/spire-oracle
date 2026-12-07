@@ -42,11 +42,13 @@ struct CombatSearchConfig {
     std::uint64_t rng_seed = 42;
 };
 
-// 1 つの候補手に対する探索統計（思考可視化＆意思決定用）
+// 1 つの候補手に対する探索統計（思考可視化＆意思決定＆実ゲームコマンド変換用）
 struct CandidateEval {
     int action_index = 0;
     std::uint32_t bits = 0;
     std::string kind;
+    int source_idx = -1; // CARD: 手札 0-based idx / POTION: スロット idx
+    int target_idx = -1; // 敵 0-based idx（ターゲット不要なら -1）
     std::string label;
     double mean_score = 0.0;
     double expected_hp = 0.0;
@@ -636,6 +638,11 @@ inline CombatSearchResult searchBattleDeterminized(
         ce.action_index = 0;
         ce.bits = rootActions[0].bits;
         ce.kind = battleActionKind(rootActions[0]);
+        if (rootActions[0].getActionType() == search::ActionType::CARD ||
+            rootActions[0].getActionType() == search::ActionType::POTION) {
+            ce.source_idx = rootActions[0].getSourceIdx();
+            ce.target_idx = rootActions[0].getTargetIdx();
+        }
         ce.label = describeBattleAction(rootBc, rootActions[0]);
         ce.expected_hp = static_cast<double>(rootBc.player.curHp);
         ce.sample_pv = {ce.label};
@@ -655,6 +662,11 @@ inline CombatSearchResult searchBattleDeterminized(
         ce.action_index = i;
         ce.bits = rootActions[i].bits;
         ce.kind = battleActionKind(rootActions[i]);
+        if (rootActions[i].getActionType() == search::ActionType::CARD ||
+            rootActions[i].getActionType() == search::ActionType::POTION) {
+            ce.source_idx = rootActions[i].getSourceIdx();
+            ce.target_idx = rootActions[i].getTargetIdx();
+        }
         ce.label = describeBattleAction(rootBc, rootActions[i]);
     }
 

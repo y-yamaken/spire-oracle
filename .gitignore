@@ -9,6 +9,7 @@ dist/
 # C++ ビルド生成物
 build/
 *.pyd
+*.pyd.old
 *.so
 *.dll
 *.exp

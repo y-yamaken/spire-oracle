@@ -429,14 +429,27 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         # 戦闘コマンド列挙
         if screen_type == "HAND_SELECT":
             choices = gs.get("choice_list") or []
+            hs_cards = screen_state_obj.get("hand") or hand_raw
+            hs_selected = screen_state_obj.get("selected") or []
+            state["hand_select"] = {
+                "selected_count": len(hs_selected),
+                "max_cards": int(screen_state_obj.get("max_cards", len(choices))),
+                "can_pick_zero": bool(screen_state_obj.get("can_pick_zero", False)),
+            }
             for idx, ch in enumerate(choices):
+                card_meta: dict[str, Any] = {"choice_index": idx, "card_name": str(ch)}
+                if idx < len(hs_cards) and isinstance(hs_cards[idx], dict):
+                    hc_obj = hs_cards[idx]
+                    card_meta["canonical_name"] = _canonical_card_name(hc_obj)
+                    card_meta["card_type"] = str(hc_obj.get("type", "")).upper()
+                    card_meta["ethereal"] = bool(hc_obj.get("ethereal", False))
                 actions.append(
                     CommAction(
                         index=len(actions),
                         command=f"CHOOSE {idx}",
                         kind="HAND_SELECT",
                         label=f"手札選択: {ch}",
-                        meta={"choice_index": idx, "card_name": str(ch)},
+                        meta=card_meta,
                     )
                 )
             if "confirm" in avail:
@@ -579,6 +592,96 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
             actions.append(CommAction(len(actions), "CANCEL", mapped_screen, cancel_lbl, {}))
 
     return state, actions
+
+
+def build_battle_snapshot(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """CommunicationMod の生 JSON から C++ search_battle_snapshot() 用の辞書を構築する。"""
+    gs = msg.get("game_state") or {}
+    combat = gs.get("combat_state")
+    screen_type = str(gs.get("screen_type", "NONE")).upper()
+    if not combat or screen_type not in ("NONE", ""):
+        return None
+
+    player = combat.get("player") or {}
+    monsters_raw = combat.get("monsters") or []
+    room_type = str(gs.get("room_type", "")).upper()
+
+    def _conv_cards(raw_list: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        out = []
+        for c in raw_list or []:
+            cost = int(c.get("cost", 1))
+            out.append(
+                {
+                    "id": str(c.get("id", c.get("name", ""))),
+                    "upgrades": int(c.get("upgrades", 0)),
+                    "cost": cost,
+                    "cost_for_turn": cost,
+                    "free_to_play_once": (cost == 0),
+                    "misc": int(c.get("misc", 0)),
+                }
+            )
+        return out
+
+    def _conv_powers(raw_list: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        return [
+            {"id": str(p.get("id", p.get("name", ""))), "amount": int(p.get("amount", 0))}
+            for p in (raw_list or [])
+        ]
+
+    monsters = []
+    is_heart = False
+    for m in monsters_raw:
+        mid = str(m.get("id", m.get("name", "")))
+        if mid == "CorruptHeart":
+            is_heart = True
+        is_gone = bool(m.get("is_gone", False))
+        half_dead = bool(m.get("half_dead", False))
+        cur_hp = int(m.get("current_hp", 0))
+        alive = (not is_gone) and cur_hp > 0
+        intent = str(m.get("intent", "NONE")).upper()
+        is_attacking = "ATTACK" in intent
+        base_dmg = int(m.get("move_base_damage", m.get("move_adjusted_damage", 0))) if is_attacking else 0
+        hits = max(1, int(m.get("move_hits", 1))) if is_attacking and base_dmg > 0 else 1
+        monsters.append(
+            {
+                "id": mid,
+                "cur_hp": cur_hp,
+                "max_hp": max(1, int(m.get("max_hp", max(1, cur_hp)))),
+                "block": int(m.get("block", 0)),
+                "alive": alive,
+                "half_dead": half_dead,
+                "is_attacking": is_attacking and base_dmg > 0,
+                "move_base_damage": base_dmg,
+                "move_hits": hits,
+                "powers": _conv_powers(m.get("powers")),
+            }
+        )
+
+    relic_ids = [str(r.get("id", r.get("name", ""))) for r in (gs.get("relics") or [])]
+    potion_ids = [str(p.get("id", "Potion Slot")) for p in (gs.get("potions") or [])]
+
+    return {
+        "ascension": int(gs.get("ascension_level", 0)),
+        "floor_num": int(gs.get("floor", 1)),
+        "turn": int(combat.get("turn", 1)),
+        "is_elite": "ELITE" in room_type,
+        "is_boss": "BOSS" in room_type,
+        "is_heart": is_heart,
+        "cur_hp": int(player.get("current_hp", gs.get("current_hp", 80))),
+        "max_hp": max(1, int(player.get("max_hp", gs.get("max_hp", 80)))),
+        "gold": int(gs.get("gold", 0)),
+        "energy": int(player.get("energy", 0)),
+        "energy_per_turn": 3,
+        "block": int(player.get("block", 0)),
+        "player_powers": _conv_powers(player.get("powers")),
+        "relic_ids": relic_ids,
+        "potion_ids": potion_ids,
+        "hand": _conv_cards(combat.get("hand")),
+        "draw_pile": _conv_cards(combat.get("draw_pile")),
+        "discard_pile": _conv_cards(combat.get("discard_pile")),
+        "exhaust_pile": _conv_cards(combat.get("exhaust_pile")),
+        "monsters": monsters,
+    }
 
 
 def _format_non_combat_choice(
