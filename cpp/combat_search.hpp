@@ -208,6 +208,25 @@ inline int countPotions(const BattleContext &bc) {
     return cnt;
 }
 
+// 瓶詰の妖精（Fairy in a Bottle）の所持数を数える
+inline int countFairyPotions(const BattleContext &bc) {
+    int cnt = 0;
+    for (int i = 0; i < bc.potionCapacity; ++i) {
+        if (bc.potions[i] == Potion::FAIRY_POTION) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+// 探索開始時のプレイヤー残資源スナップショット（復活系リソースの自殺ハック防止用）
+struct RootResources {
+    int hp = 0;
+    int potions = 0;
+    int fairies = 0;
+    bool hasLizardTail = false;
+};
+
 // 敵の今ターン予定被ダメージ合計を計算する
 inline int calcTotalIncomingDamage(const BattleContext &bc) {
     int total = 0;
@@ -272,8 +291,7 @@ inline std::uint64_t hashBattleState(const BattleContext &bc) {
 // （将来 Phase 2 ではここをニューラルネットの盤面 Value 予測に差し替え可能）
 inline double evaluateBattleState(
     const BattleContext &bc,
-    int rootHp,
-    int rootPotions,
+    const RootResources &root,
     const CombatSearchConfig &cfg,
     bool midTurn
 ) {
@@ -282,22 +300,39 @@ inline double evaluateBattleState(
         cfg.is_heart ? 1.0 :
         cfg.is_boss  ? 5.0 :
         cfg.is_elite ? 12.0 : 26.0;
-    if (rootHp * 100 <= std::max(1, bc.player.maxHp) * 40) {
+    if (root.hp * 100 <= std::max(1, bc.player.maxHp) * 40) {
         potionValue *= 0.45; // HP 40% 以下のピンチ時は雑魚戦でも生存優先でポーション使用を許容
     }
 
     const int curPotions = countPotions(bc);
-    const double potionScore = (curPotions - rootPotions) * potionValue;
+    const int curFairies = countFairyPotions(bc);
+    const bool curHasLizardTail = bc.player.hasRelic<RelicId::LIZARD_TAIL>();
+
+    // 通常ポーションの増減（妖精ポーションは別枠で重く評価するため除外）
+    const int curNonFairy = curPotions - curFairies;
+    const int rootNonFairy = root.potions - root.fairies;
+    double potionScore = (curNonFairy - rootNonFairy) * potionValue;
+
+    // 瓶詰の妖精 / トカゲの尻尾の消費は、復活で増える HP 評価を確実に上回る大幅ペナルティを課す
+    // （あえて無防備で死亡して復活 HP を稼ぐ報酬ハッキングを完全防止しつつ、真の敗北 -10000 は回避する）
+    const double maxHp = std::max(1, bc.player.maxHp);
+    const int fairiesUsed = std::max(0, root.fairies - curFairies);
+    if (fairiesUsed > 0) {
+        const double reviveHp = maxHp * (bc.player.hasRelic<RelicId::SACRED_BARK>() ? 0.6 : 0.3);
+        potionScore -= fairiesUsed * std::max(450.0, reviveHp * 22.0);
+    }
+    if (root.hasLizardTail && !curHasLizardTail) {
+        potionScore -= std::max(700.0, maxHp * 0.5 * 22.0);
+    }
 
     if (bc.outcome == Outcome::PLAYER_LOSS) {
         return -10000.0 + bc.turn * 2.0;
     }
 
-    const double maxHp = std::max(1, bc.player.maxHp);
     const double hpRatio = static_cast<double>(bc.player.curHp) / maxHp;
 
     if (bc.outcome == Outcome::PLAYER_VICTORY) {
-        // 勝利時は残 HP を最重視しつつ、ポーション温存と短ターン決着を加点
+        // 勝利時は残 HP を最重視しつつ、ポーション・復活リソース温存と短ターン決着を加点
         double score = 1500.0
             + bc.player.curHp * 14.0
             + hpRatio * 120.0
@@ -315,7 +350,7 @@ inline double evaluateBattleState(
     if (bc.player.curHp < 20) {
         score -= (20 - bc.player.curHp) * 4.0;
     }
-    score -= std::max(0, rootHp - bc.player.curHp) * 2.0;
+    score -= std::max(0, root.hp - bc.player.curHp) * 2.0;
 
     // 2. 敵の生存数・残 HP・脅威度ペナルティ
     int aliveMonsters = 0;
@@ -416,8 +451,7 @@ struct BeamNode {
 // ターン終了後の上位候補盤面（＋途中勝利盤面）を返す
 inline std::vector<BeamNode> expandSingleTurn(
     const BeamNode &startNode,
-    int rootHp,
-    int rootPotions,
+    const RootResources &root,
     const CombatSearchConfig &cfg,
     bool recordPv,
     std::int64_t &nodesExpanded
@@ -425,7 +459,7 @@ inline std::vector<BeamNode> expandSingleTurn(
     std::vector<BeamNode> finished;
     if (startNode.bc.outcome != Outcome::UNDECIDED) {
         BeamNode done = startNode;
-        done.score = evaluateBattleState(done.bc, rootHp, rootPotions, cfg, false);
+        done.score = evaluateBattleState(done.bc, root, cfg, false);
         finished.push_back(std::move(done));
         return finished;
     }
@@ -460,14 +494,14 @@ inline std::vector<BeamNode> expandSingleTurn(
                 if (child.bc.outcome != Outcome::UNDECIDED ||
                     child.bc.turn != startTurn ||
                     act.getActionType() == search::ActionType::END_TURN) {
-                    child.score = evaluateBattleState(child.bc, rootHp, rootPotions, cfg, false);
+                    child.score = evaluateBattleState(child.bc, root, cfg, false);
                     finished.push_back(std::move(child));
                     continue;
                 }
 
                 const std::uint64_t h = hashBattleState(child.bc);
                 if (visitedTurnStates.insert(h).second) {
-                    child.score = evaluateBattleState(child.bc, rootHp, rootPotions, cfg, true);
+                    child.score = evaluateBattleState(child.bc, root, cfg, true);
                     nextFrontier.push_back(std::move(child));
                 }
             }
@@ -491,13 +525,13 @@ inline std::vector<BeamNode> expandSingleTurn(
             search::Action(search::ActionType::END_TURN).execute(node.bc);
             ++nodesExpanded;
         }
-        node.score = evaluateBattleState(node.bc, rootHp, rootPotions, cfg, false);
+        node.score = evaluateBattleState(node.bc, root, cfg, false);
         finished.push_back(std::move(node));
     }
 
     if (finished.empty()) {
         BeamNode fallback = startNode;
-        fallback.score = evaluateBattleState(fallback.bc, rootHp, rootPotions, cfg, false);
+        fallback.score = evaluateBattleState(fallback.bc, root, cfg, false);
         finished.push_back(std::move(fallback));
     }
 
@@ -534,8 +568,7 @@ inline SubtreeOutcome evaluateSubtreeMultiTurn(
     const std::string &firstActionLabel,
     bool firstActionEndedTurn,
     int rootTurn,
-    int rootHp,
-    int rootPotions,
+    const RootResources &root,
     const CombatSearchConfig &cfg,
     bool recordPv,
     std::int64_t &nodesExpanded
@@ -544,7 +577,7 @@ inline SubtreeOutcome evaluateSubtreeMultiTurn(
 
     // 1 手目で即終了した場合
     if (afterFirstAction.outcome != Outcome::UNDECIDED) {
-        res.bestScore = evaluateBattleState(afterFirstAction, rootHp, rootPotions, cfg, false);
+        res.bestScore = evaluateBattleState(afterFirstAction, root, cfg, false);
         res.finalHp = afterFirstAction.player.curHp;
         res.won = (afterFirstAction.outcome == Outcome::PLAYER_VICTORY);
         res.lethalThisTurn = res.won && (afterFirstAction.turn == rootTurn);
@@ -562,11 +595,11 @@ inline SubtreeOutcome evaluateSubtreeMultiTurn(
     }
 
     if (firstActionEndedTurn || afterFirstAction.turn != rootTurn) {
-        initNode.score = evaluateBattleState(initNode.bc, rootHp, rootPotions, cfg, false);
+        initNode.score = evaluateBattleState(initNode.bc, root, cfg, false);
         currentBeam.push_back(std::move(initNode));
     } else {
         // まず現在ターンの残りを展開
-        currentBeam = expandSingleTurn(initNode, rootHp, rootPotions, cfg, recordPv, nodesExpanded);
+        currentBeam = expandSingleTurn(initNode, root, cfg, recordPv, nodesExpanded);
     }
 
     // 今ターン中にリーサルできる手があるかチェック
@@ -589,7 +622,7 @@ inline SubtreeOutcome evaluateSubtreeMultiTurn(
             CombatSearchConfig subCfg = cfg;
             subCfg.intra_turn_beam = std::max(6, cfg.intra_turn_beam / 2);
             subCfg.inter_turn_beam = std::max(2, cfg.inter_turn_beam / 2);
-            auto expanded = expandSingleTurn(n, rootHp, rootPotions, subCfg, false, nodesExpanded);
+            auto expanded = expandSingleTurn(n, root, subCfg, false, nodesExpanded);
             for (auto &e : expanded) {
                 // PV は初ターンのものを引き継ぐ
                 if (recordPv) {
@@ -652,8 +685,12 @@ inline CombatSearchResult searchBattleDeterminized(
     }
 
     const int numActions = static_cast<int>(rootActions.size());
-    const int rootHp = rootBc.player.curHp;
-    const int rootPotions = countPotions(rootBc);
+    const RootResources root{
+        rootBc.player.curHp,
+        countPotions(rootBc),
+        countFairyPotions(rootBc),
+        rootBc.player.hasRelic<RelicId::LIZARD_TAIL>(),
+    };
     const int rootTurn = rootBc.turn;
 
     result.candidates.resize(numActions);
@@ -690,8 +727,7 @@ inline CombatSearchResult searchBattleDeterminized(
                 result.candidates[i].label,
                 endedTurn,
                 rootTurn,
-                rootHp,
-                rootPotions,
+                root,
                 cfg,
                 true,
                 result.nodes_expanded
@@ -700,7 +736,7 @@ inline CombatSearchResult searchBattleDeterminized(
             auto &ce = result.candidates[i];
             ce.mean_score += sub.bestScore;
             ce.expected_hp += static_cast<double>(sub.finalHp);
-            ce.expected_damage += static_cast<double>(std::max(0, rootHp - sub.finalHp));
+            ce.expected_damage += static_cast<double>(std::max(0, root.hp - sub.finalHp));
             ce.win_rate += sub.won ? 1.0 : 0.0;
             ce.lethal_rate += sub.lethalThisTurn ? 1.0 : 0.0;
 

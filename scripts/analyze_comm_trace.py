@@ -64,9 +64,9 @@ def analyze_trace(
     avg_ms = (sum(elapsed_list) / len(elapsed_list)) if elapsed_list else 0.0
     max_ms = max(elapsed_list) if elapsed_list else 0.0
 
-    # 1. 同一フロア・同一画面での同一コマンド連続送信ループ疑い検知
+    # 1. 同一フロア・同一画面・同一推奨ラベルでの同一コマンド連続送信ループ疑い検知
     loop_warnings: list[dict[str, Any]] = []
-    streak_key: tuple[Any, Any, Any] | None = None
+    streak_key: tuple[Any, Any, Any, Any] | None = None
     streak_count = 0
     for r in state_recs:
         cmd = r.get("sent_command") or r.get("best_command")
@@ -77,7 +77,11 @@ def analyze_trace(
             streak_key = None
             streak_count = 0
             continue
-        key = (r.get("floor_num"), r.get("screen_state"), cmd)
+        top_label = ""
+        cands = r.get("top_candidates") or []
+        if cands:
+            top_label = str(cands[0].get("label", ""))
+        key = (r.get("floor_num"), r.get("screen_state"), cmd, top_label)
         if key == streak_key:
             streak_count += 1
             if streak_count == 3:
@@ -86,7 +90,7 @@ def analyze_trace(
                         "seq": r.get("seq"),
                         "floor": r.get("floor_num"),
                         "screen": r.get("screen_state"),
-                        "command": cmd,
+                        "command": f"{cmd} ({top_label})",
                     }
                 )
         else:

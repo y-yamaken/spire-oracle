@@ -583,6 +583,76 @@ def test_cpp_snapshot_search_lethal_order_potion_and_targeting() -> None:
     assert adv_e.best_command == "PLAY 2 0"  # Defend ではなく Strike(6*1.5=9) で即撃破
     assert adv_e.candidates[0].win_rate == 1.0
 
+    # シナリオ F: 瓶詰の妖精(FairyPotion)所持時に、わざと無防備ENDで自殺復活(HP22)を狙わず防御/脱力すること
+    fairy_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1,
+            "floor": 13,
+            "ascension_level": 20,
+            "current_hp": 33,
+            "max_hp": 75,
+            "gold": 99,
+            "room_type": "MonsterRoomElite",
+            "screen_type": "NONE",
+            "keys": {},
+            "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "バーニングブラッド", "counter": -1}],
+            "potions": [
+                {"id": "FairyPotion", "name": "瓶詰の妖精", "can_use": False, "requires_target": False},
+                {"id": "Potion Slot", "name": "Potion Slot", "can_use": False, "requires_target": False},
+            ],
+            "combat_state": {
+                "turn": 10,
+                "player": {
+                    "current_hp": 33,
+                    "max_hp": 75,
+                    "energy": 3,
+                    "block": 0,
+                    "powers": [
+                        {"id": "Dexterity", "amount": -4},
+                        {"id": "Strength", "amount": -4},
+                    ],
+                },
+                "hand": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Shrug It Off", "name": "受け流し", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Shrug It Off", "name": "受け流し", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Clothesline", "name": "ラリアット", "upgrades": 0, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                ],
+                "draw_pile": [{"id": "Bash", "name": "強打", "upgrades": 0, "cost": 2}],
+                "discard_pile": [
+                    {"id": "Pommel Strike", "name": "ポンメルストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                ],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "Lagavulin",
+                        "name": "ラガヴーリン",
+                        "current_hp": 52,
+                        "max_hp": 112,
+                        "block": 0,
+                        "is_gone": False,
+                        "half_dead": False,
+                        "intent": "ATTACK",
+                        "move_base_damage": 20,
+                        "move_adjusted_damage": 15,
+                        "move_hits": 1,
+                        "powers": [{"id": "Weakened", "amount": 1}],
+                    }
+                ],
+            },
+        },
+    }
+    adv_f = advisor.advise(fairy_msg)
+    assert "[C++先読み" in adv_f.candidates[0].reason
+    assert adv_f.best_command != "END"
+
 
 def test_live_sim_and_comm_web_router_endpoints() -> None:
     """LIVE SIM / STEAM COMM 参謀ルーターの全エンドポイントが正しく応答すること。"""
