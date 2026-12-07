@@ -268,7 +268,8 @@ inline void applyPlayerPower(Player &p, const std::string &pid, int amt) {
         p.strength = amt;
     } else if (pid == "Dexterity") {
         p.dexterity = amt;
-    } else if (pid == "Artifact") {
+    } else if (pid == "Artifact" && amt > 0) {
+        p.setHasStatus<PlayerStatus::ARTIFACT>(true);
         p.artifact = amt;
     } else if (pid == "Focus") {
         p.focus = amt;
@@ -361,21 +362,27 @@ inline void applyPlayerPower(Player &p, const std::string &pid, int amt) {
     }
 }
 
-// モンスターのパワーを復元
+// モンスターのパワーを復元（STRENGTH 以外は必ず statusBits も立てる）
 inline void applyMonsterPower(Monster &m, const std::string &pid, int amt) {
     if (pid == "Strength") {
         m.strength = amt;
-    } else if (pid == "Vulnerable") {
+    } else if (pid == "Vulnerable" && amt > 0) {
+        m.setHasStatus<MonsterStatus::VULNERABLE>(true);
         m.vulnerable = amt;
-    } else if (pid == "Weakened" || pid == "Weak") {
+    } else if ((pid == "Weakened" || pid == "Weak") && amt > 0) {
+        m.setHasStatus<MonsterStatus::WEAK>(true);
         m.weak = amt;
-    } else if (pid == "Artifact") {
+    } else if (pid == "Artifact" && amt > 0) {
+        m.setHasStatus<MonsterStatus::ARTIFACT>(true);
         m.artifact = static_cast<std::int8_t>(amt);
-    } else if (pid == "Metallicize") {
+    } else if (pid == "Metallicize" && amt > 0) {
+        m.setHasStatus<MonsterStatus::METALLICIZE>(true);
         m.metallicize = static_cast<std::int8_t>(amt);
-    } else if (pid == "Plated Armor") {
+    } else if (pid == "Plated Armor" && amt > 0) {
+        m.setHasStatus<MonsterStatus::PLATED_ARMOR>(true);
         m.platedArmor = static_cast<std::int8_t>(amt);
-    } else if (pid == "Poison") {
+    } else if (pid == "Poison" && amt > 0) {
+        m.setHasStatus<MonsterStatus::POISON>(true);
         m.poison = static_cast<std::int8_t>(amt);
     } else if (pid == "Anger" || pid == "Enrage") {
         m.setHasStatus<MonsterStatus::ENRAGE>(true);

@@ -530,6 +530,59 @@ def test_cpp_snapshot_search_lethal_order_potion_and_targeting() -> None:
     adv_d2 = advisor.advise(elixir_hs)
     assert adv_d2.best_command == "CONFIRM"
 
+    # シナリオ E: 既に脆弱(Vulnerable=1)が付いているデカアゴムシ(HP9, 攻撃12)に対し、
+    # Strike(6*1.5=9) で確実に即リーサルを取ること（statusBits 漏れ回帰テスト）
+    vuln_lethal_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1,
+            "floor": 1,
+            "ascension_level": 20,
+            "current_hp": 50,
+            "max_hp": 75,
+            "gold": 99,
+            "room_type": "MonsterRoom",
+            "screen_type": "NONE",
+            "keys": {},
+            "deck": [],
+            "relics": [],
+            "potions": [],
+            "combat_state": {
+                "turn": 3,
+                "player": {"current_hp": 50, "max_hp": 75, "energy": 1, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                ],
+                "draw_pile": [],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "JawWorm",
+                        "name": "デカアゴムシ",
+                        "current_hp": 9,
+                        "max_hp": 44,
+                        "block": 0,
+                        "is_gone": False,
+                        "half_dead": False,
+                        "intent": "ATTACK",
+                        "move_base_damage": 12,
+                        "move_adjusted_damage": 12,
+                        "move_hits": 1,
+                        "powers": [{"id": "Vulnerable", "amount": 1}],
+                    }
+                ],
+            },
+        },
+    }
+    adv_e = advisor.advise(vuln_lethal_msg)
+    assert "[C++先読み" in adv_e.candidates[0].reason
+    assert adv_e.best_command == "PLAY 2 0"  # Defend ではなく Strike(6*1.5=9) で即撃破
+    assert adv_e.candidates[0].win_rate == 1.0
+
 
 def test_live_sim_and_comm_web_router_endpoints() -> None:
     """LIVE SIM / STEAM COMM 参謀ルーターの全エンドポイントが正しく応答すること。"""
