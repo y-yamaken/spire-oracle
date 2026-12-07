@@ -177,10 +177,13 @@ inline std::vector<search::Action> enumerateBattleActions(const BattleContext &b
 }
 
 // 戦闘中の未観測情報（山札順・未来 RNG）のみを指定シードで再サンプリングする
+// ※CARD_SELECT 中（Secret Weapon / Seek 等で山札インデックスを参照中）は山札をシャッフルしない
 inline void determinizeBattleContext(BattleContext &bc, std::uint64_t rngSeed) {
     std::mt19937_64 rng(rngSeed);
 
-    if (!bc.player.hasRelic<RelicId::FROZEN_EYE>() && bc.cards.drawPile.size() > 1) {
+    if (bc.inputState != InputState::CARD_SELECT &&
+        !bc.player.hasRelic<RelicId::FROZEN_EYE>() &&
+        bc.cards.drawPile.size() > 1) {
         std::shuffle(bc.cards.drawPile.begin(), bc.cards.drawPile.end(), rng);
     }
 
@@ -272,11 +275,14 @@ inline double evaluateBattleState(
     const CombatSearchConfig &cfg,
     bool midTurn
 ) {
-    // ポーション 1 個あたりの温存価値（雑魚戦ほど温存、ボス・心臓ほど惜しまず使用）
-    const double potionValue =
+    // ポーション 1 個あたりの温存価値（雑魚戦ほど温存、ピンチ時やボス・心臓ほど惜しまず使用）
+    double potionValue =
         cfg.is_heart ? 1.0 :
-        cfg.is_boss  ? 6.0 :
-        cfg.is_elite ? 14.0 : 28.0;
+        cfg.is_boss  ? 5.0 :
+        cfg.is_elite ? 12.0 : 26.0;
+    if (rootHp * 100 <= std::max(1, bc.player.maxHp) * 40) {
+        potionValue *= 0.45; // HP 40% 以下のピンチ時は雑魚戦でも生存優先でポーション使用を許容
+    }
 
     const int curPotions = countPotions(bc);
     const double potionScore = (curPotions - rootPotions) * potionValue;
@@ -330,9 +336,19 @@ inline double evaluateBattleState(
         if (m.weak > 0) {
             score += std::min(m.weak, 4) * 4.0;
         }
-        // 敵の筋力上昇は脅威
+        // 敵の筋力上昇・スケーリングバフは大きな脅威（Gremlin Nob の Enrage 誘発や Ritual を抑制）
         if (m.strength > 0) {
-            enemyThreat += m.strength * 4.0;
+            const double strWeight = m.hasStatus<MonsterStatus::ENRAGE>() ? 9.5 : 5.0;
+            enemyThreat += m.strength * strWeight;
+        }
+        if (m.hasStatus<MonsterStatus::RITUAL>()) {
+            enemyThreat += m.getStatus<MonsterStatus::RITUAL>() * 10.0;
+        }
+        if (m.metallicize > 0) {
+            enemyThreat += m.metallicize * 2.5;
+        }
+        if (m.platedArmor > 0) {
+            enemyThreat += m.platedArmor * 2.0;
         }
     }
     score -= enemyThreat;

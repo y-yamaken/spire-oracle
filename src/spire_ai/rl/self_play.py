@@ -1,0 +1,307 @@
+"""Expert Iteration 用の並列自己対戦データ生成エンジン。
+
+最新のベストモデル（SpireOracleNet）× C++ 戦闘探索を使って自己対戦を回し、
+マクロ選択では「Top-K ボルツマン温度探索」を行うことで、
+質の高い候補同士の比較データを効率よく収集する。
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import math
+import random
+import time
+from typing import Any
+
+from spire_ai.env import SpireEnvironment
+from spire_ai.macro import MacroStrategy
+from spire_ai.nn.encoder import EncodedState, StateEncoder
+from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
+
+
+@dataclass(frozen=True)
+class SelfPlayConfig:
+    """1 世代分の自己対戦データ収集設定。"""
+
+    num_runs: int = 80
+    start_seed: int = 10_000
+    workers: int = 12
+    ascension_schedule: tuple[int, ...] = (0, 0, 5, 10, 15, 20)
+    heart_on_a20: bool = True
+    nn_macro_weight: float = 0.65
+    macro_temperature: float = 8.0   # Top-K ボルツマン探索温度（0 で貪欲）
+    macro_top_k: int = 3             # 探索対象とする上位候補数
+    det: int = 3                     # 収集時の戦闘決定化ワールド数
+    boss_det: int = 5
+    lookahead: int = 1
+    intra_beam: int = 12
+    inter_beam: int = 3
+
+
+def _sample_softmax_topk(
+    scored_indices: list[tuple[float, int]],
+    temperature: float,
+    top_k: int,
+    rng: random.Random,
+) -> int:
+    """上位 K 候補から温度付きソフトマックス分布で行動をサンプリングする。"""
+    if len(scored_indices) == 1 or temperature <= 1e-6:
+        return scored_indices[0][1]
+
+    k = min(top_k, len(scored_indices))
+    top_items = scored_indices[:k]
+    max_sc = top_items[0][0]
+    weights = [math.exp(max(-30.0, (sc - max_sc) / temperature)) for sc, _ in top_items]
+    total_w = sum(weights)
+    if total_w <= 0.0:
+        return top_items[0][1]
+
+    r = rng.random() * total_w
+    acc = 0.0
+    for w, (_, action_idx) in zip(weights, top_items):
+        acc += w
+        if r <= acc:
+            return action_idx
+    return top_items[-1][1]
+
+
+def _score_macro_with_oracle(
+    env: SpireEnvironment,
+    state: dict[str, Any],
+    macro: MacroStrategy,
+    evaluator: OracleEvaluator | None,
+    nn_weight: float,
+) -> list[tuple[float, int]]:
+    """非戦闘画面の合法手を (スコア, action_index) の降順リストで返す。"""
+    actions = env.get_legal_actions()
+    if len(actions) == 1:
+        return [(0.0, actions[0].index)]
+
+    heur = macro.decide(state, actions)
+    # 報酬の自明回収（ゴールド・レリック・必須鍵・ポーション空き）は即決
+    if state.get("screen_state") == "REWARDS" and heur.candidates[0].score >= 240.0:
+        return [(heur.candidates[0].score, heur.candidates[0].action_index)]
+
+    if evaluator is None or nn_weight <= 0.0:
+        return [(c.score, c.action_index) for c in heur.candidates]
+
+    heur_map = {c.action_index: c.score for c in heur.candidates}
+    h_vals = list(heur_map.values())
+    h_min, h_max = min(h_vals), max(h_vals)
+    h_span = max(1e-6, h_max - h_min)
+
+    states_to_eval: list[dict[str, Any]] = []
+    overrides: list[OraclePrediction | None] = []
+    for a in actions:
+        sim = env.clone()
+        sim.step(a.index)
+        if sim.is_done:
+            if sim.outcome == "VICTORY":
+                overrides.append(OraclePrediction(1.0, 56.0, 1.0))
+            else:
+                overrides.append(OraclePrediction(0.0, float(sim.floor_num), 0.0))
+            states_to_eval.append(state)
+        else:
+            overrides.append(None)
+            states_to_eval.append(sim.get_state())
+
+    preds = evaluator.evaluate_states(states_to_eval)
+    scored: list[tuple[float, int]] = []
+    for a, pred, ov in zip(actions, preds, overrides):
+        p = ov or pred
+        h_norm = ((heur_map[a.index] - h_min) / h_span) * 100.0 if h_span > 1e-5 else 50.0
+        total = nn_weight * p.combined_value + (1.0 - nn_weight) * h_norm
+        scored.append((total, a.index))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored
+
+
+def _play_one_self_play_run(
+    run_id: int,
+    seed: int,
+    ascension: int,
+    target_heart: bool,
+    cfg: SelfPlayConfig,
+    evaluator: OracleEvaluator | None,
+) -> tuple[list[EncodedState], list[float], list[float], list[float], list[float], list[int], dict[str, Any]]:
+    env = SpireEnvironment(character="IRONCLAD", seed=seed, ascension=ascension)
+    macro = MacroStrategy(target_heart=target_heart)
+    encoder = StateEncoder()
+    rng = random.Random(seed * 7919 + run_id)
+
+    samples: list[EncodedState] = []
+    battle_indices: list[int] = []
+    target_battle_hp: list[float] = []
+    battle_mask: list[float] = []
+
+    was_in_battle = False
+    last_battle_turn = -1
+    step_counter = 0
+
+    while not env.is_done and step_counter < 6000:
+        if env.num_legal_actions() <= 0:
+            break
+
+        in_battle = env.is_in_battle
+        if was_in_battle and not in_battle:
+            end_hp_ratio = max(0.0, min(1.0, env.cur_hp / max(1, env.max_hp)))
+            for idx in battle_indices:
+                target_battle_hp[idx] = end_hp_ratio
+            battle_indices.clear()
+            last_battle_turn = -1
+
+        if in_battle:
+            if env.turn != last_battle_turn:
+                state = env.get_state()
+                samples.append(encoder.encode(state))
+                battle_indices.append(len(samples) - 1)
+                target_battle_hp.append(0.0)
+                battle_mask.append(1.0)
+                last_battle_turn = env.turn
+
+            is_boss = env.floor_num in (16, 33, 50, 51, 56)
+            search_out = env.search_battle(
+                determinizations=cfg.boss_det if is_boss else cfg.det,
+                lookahead_turns=cfg.lookahead,
+                intra_turn_beam=cfg.intra_beam,
+                inter_turn_beam=cfg.inter_beam,
+                max_actions_per_turn=12,
+                rng_seed=(seed * 1000003 + step_counter * 9176 + 17) & 0xFFFFFFFFFFFFFFFF,
+            )
+            action_idx = search_out.best_action_index
+        else:
+            state = env.get_state()
+            if state["screen_state"] in (
+                "MAP_SCREEN",
+                "REWARDS",
+                "BOSS_RELIC_REWARDS",
+                "REST_ROOM",
+                "SHOP_ROOM",
+                "EVENT_SCREEN",
+            ):
+                samples.append(encoder.encode(state))
+                target_battle_hp.append(0.0)
+                battle_mask.append(0.0)
+
+            scored = _score_macro_with_oracle(
+                env=env,
+                state=state,
+                macro=macro,
+                evaluator=evaluator,
+                nn_weight=cfg.nn_macro_weight,
+            )
+            action_idx = _sample_softmax_topk(
+                scored,
+                temperature=cfg.macro_temperature,
+                top_k=cfg.macro_top_k,
+                rng=rng,
+            )
+
+        was_in_battle = in_battle
+        env.step(action_idx)
+        step_counter += 1
+
+    if battle_indices:
+        end_hp_ratio = 0.0 if env.outcome == "LOSS" else max(0.0, min(1.0, env.cur_hp / max(1, env.max_hp)))
+        for idx in battle_indices:
+            target_battle_hp[idx] = end_hp_ratio
+
+    won = 1.0 if env.outcome == "VICTORY" else 0.0
+    floor_norm = 1.0 if env.outcome == "VICTORY" else min(1.0, env.floor_num / 56.0)
+    n = len(samples)
+
+    meta = {
+        "run_id": run_id,
+        "seed": seed,
+        "ascension": ascension,
+        "outcome": env.outcome,
+        "act": env.act,
+        "floor": env.floor_num,
+        "samples": n,
+    }
+    return (
+        samples,
+        [won] * n,
+        [floor_norm] * n,
+        target_battle_hp,
+        battle_mask,
+        [run_id] * n,
+        meta,
+    )
+
+
+def run_self_play_batch(
+    cfg: SelfPlayConfig,
+    evaluator: OracleEvaluator | None = None,
+    verbose: bool = True,
+) -> tuple[list[EncodedState], list[float], list[float], list[float], list[float], list[int], dict[str, Any]]:
+    """指定ラン数の自己対戦を並列実行し、集約データと統計サマリーを返す。"""
+    t0 = time.perf_counter()
+    all_samples: list[EncodedState] = []
+    all_win: list[float] = []
+    all_floor: list[float] = []
+    all_battle_hp: list[float] = []
+    all_battle_mask: list[float] = []
+    all_run_ids: list[int] = []
+    metas: list[dict[str, Any]] = []
+
+    with ThreadPoolExecutor(max_workers=cfg.workers) as ex:
+        futs = []
+        for i in range(cfg.num_runs):
+            asc = cfg.ascension_schedule[i % len(cfg.ascension_schedule)]
+            seed = cfg.start_seed + i
+            target_heart = cfg.heart_on_a20 and (asc == 20)
+            futs.append(
+                ex.submit(
+                    _play_one_self_play_run,
+                    run_id=i,
+                    seed=seed,
+                    ascension=asc,
+                    target_heart=target_heart,
+                    cfg=cfg,
+                    evaluator=evaluator,
+                )
+            )
+
+        done = 0
+        for fut in as_completed(futs):
+            s, w, f, bhp, bmask, rids, meta = fut.result()
+            all_samples.extend(s)
+            all_win.extend(w)
+            all_floor.extend(f)
+            all_battle_hp.extend(bhp)
+            all_battle_mask.extend(bmask)
+            all_run_ids.extend(rids)
+            metas.append(meta)
+            done += 1
+            if verbose and (done % max(1, cfg.num_runs // 4) == 0 or done == cfg.num_runs):
+                wins_so_far = sum(1 for m in metas if m["outcome"] == "VICTORY")
+                print(
+                    f"    [Self-Play] {done:3d}/{cfg.num_runs} runs | "
+                    f"勝利 {wins_so_far:2d} | サンプル {len(all_samples):,} | {time.perf_counter() - t0:.1f}s"
+                )
+
+    wins = sum(1 for m in metas if m["outcome"] == "VICTORY")
+    a0_runs = [m for m in metas if m["ascension"] == 0]
+    a20_runs = [m for m in metas if m["ascension"] == 20]
+    stats = {
+        "runs": len(metas),
+        "wins": wins,
+        "win_rate": wins / max(1, len(metas)),
+        "avg_floor": sum(m["floor"] for m in metas) / max(1, len(metas)),
+        "a0_win_rate": (
+            sum(1 for m in a0_runs if m["outcome"] == "VICTORY") / len(a0_runs)
+            if a0_runs
+            else 0.0
+        ),
+        "a20_avg_floor": (
+            sum(m["floor"] for m in a20_runs) / len(a20_runs)
+            if a20_runs
+            else 0.0
+        ),
+        "samples": len(all_samples),
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+    return all_samples, all_win, all_floor, all_battle_hp, all_battle_mask, all_run_ids, stats

@@ -1,0 +1,246 @@
+"""リプレイバッファからの正則化強化・Early Stopping 付き学習器。
+
+Phase 2 で確認した小データ時の過学習を抑えるため、以下を組み込んでいる：
+- ラン単位の Train/Val 分割（データリーク防止）
+- Label Smoothing（勝敗ラベルの過信抑制）
+- 強めの Dropout / Weight Decay / 低学習率 Cosine Schedule
+- Early Stopping（Val Loss が改善しなくなったら終了して GPU 稼働を節約）
+- GpuLoadGuard（RTX 5090 での張り付き・発熱防止、クラウド GPU では無効化可）
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from spire_ai.nn.gpu_guard import GpuLoadGuard
+from spire_ai.nn.inference import save_checkpoint
+from spire_ai.nn.model import OracleModelConfig, SpireOracleNet
+
+
+INPUT_KEYS = (
+    "global_feats",
+    "card_ids",
+    "card_zones",
+    "card_feats",
+    "card_mask",
+    "relic_ids",
+    "relic_feats",
+    "relic_mask",
+    "monster_ids",
+    "monster_feats",
+    "monster_mask",
+)
+TARGET_KEYS = ("target_win", "target_floor", "target_battle_hp", "battle_mask")
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    """学習ハイパーパラメータと安全制御設定。"""
+
+    epochs: int = 18
+    batch_size: int = 128
+    lr: float = 5e-4
+    weight_decay: float = 1e-2
+    dropout: float = 0.20
+    label_smoothing: float = 0.03
+    patience: int = 4
+    val_ratio: float = 0.15
+    duty_cycle: float = 0.55
+    use_gpu_guard: bool = True
+    device: str = "auto"
+    seed: int = 42
+
+
+class _TensorDictDataset(Dataset):
+    def __init__(self, arrays: dict[str, np.ndarray], indices: np.ndarray) -> None:
+        self.data = {
+            k: torch.from_numpy(np.ascontiguousarray(arrays[k][indices]))
+            for k in INPUT_KEYS + TARGET_KEYS
+        }
+        self.length = len(indices)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        return {k: v[idx] for k, v in self.data.items()}
+
+
+def _compute_losses(
+    out: dict[str, torch.Tensor],
+    batch: dict[str, torch.Tensor],
+    label_smoothing: float = 0.0,
+) -> torch.Tensor:
+    target_win = batch["target_win"]
+    if label_smoothing > 0.0:
+        target_win = target_win * (1.0 - 2.0 * label_smoothing) + label_smoothing
+
+    win_loss = F.binary_cross_entropy_with_logits(out["win_logit"], target_win)
+    floor_loss = F.smooth_l1_loss(out["floor_progress"], batch["target_floor"])
+
+    bmask = batch["battle_mask"]
+    b_denom = bmask.sum().clamp(min=1.0)
+    battle_loss = (
+        F.smooth_l1_loss(out["battle_hp_ratio"], batch["target_battle_hp"], reduction="none") * bmask
+    ).sum() / b_denom
+
+    return win_loss + 2.5 * floor_loss + 1.5 * battle_loss
+
+
+@torch.inference_mode()
+def _eval_loader(
+    model: SpireOracleNet,
+    loader: DataLoader,
+    device: torch.device,
+) -> dict[str, float]:
+    model.eval()
+    loss_sum = 0.0
+    total_n = 0
+    win_correct = 0
+    floor_err = 0.0
+    battle_err = 0.0
+    battle_n = 0.0
+
+    for batch in loader:
+        batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        inputs = {k: batch[k] for k in INPUT_KEYS}
+        out = model(**inputs)
+        loss = _compute_losses(out, batch, label_smoothing=0.0)
+
+        bsz = batch["target_win"].size(0)
+        loss_sum += float(loss.item()) * bsz
+        total_n += bsz
+        win_correct += int(((out["win_prob"] >= 0.5).float() == batch["target_win"]).sum().item())
+        floor_err += float((out["floor_progress"] - batch["target_floor"]).abs().sum().item()) * 56.0
+        bmask = batch["battle_mask"]
+        battle_err += float(((out["battle_hp_ratio"] - batch["target_battle_hp"]).abs() * bmask).sum().item())
+        battle_n += float(bmask.sum().item())
+
+    return {
+        "val_loss": loss_sum / max(1, total_n),
+        "val_win_acc": win_correct / max(1, total_n),
+        "val_floor_mae": floor_err / max(1, total_n),
+        "val_battle_hp_mae": battle_err / max(1.0, battle_n),
+    }
+
+
+def train_from_buffer(
+    arrays: dict[str, np.ndarray],
+    out_checkpoint: str | Path,
+    cfg: TrainConfig | None = None,
+    warm_start_path: str | Path | None = None,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """結合済みリプレイバッファ配列からモデルを学習し、最良重みを保存してメトリクスを返す。"""
+    cfg = cfg or TrainConfig()
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+
+    if cfg.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(cfg.device)
+
+    run_ids = arrays["run_id"]
+    unique_runs = np.unique(run_ids)
+    rng = np.random.default_rng(cfg.seed)
+    rng.shuffle(unique_runs)
+
+    n_val_runs = max(1, int(len(unique_runs) * cfg.val_ratio))
+    val_run_set = unique_runs[:n_val_runs]
+    val_mask = np.isin(run_ids, val_run_set)
+    train_idx = np.nonzero(~val_mask)[0]
+    val_idx = np.nonzero(val_mask)[0]
+
+    train_ds = _TensorDictDataset(arrays, train_idx)
+    val_ds = _TensorDictDataset(arrays, val_idx)
+    train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, drop_last=False)
+    val_loader = DataLoader(val_ds, batch_size=256, shuffle=False)
+
+    model_cfg = OracleModelConfig(dropout=cfg.dropout)
+    model = SpireOracleNet(model_cfg).to(device)
+    if warm_start_path is not None and Path(warm_start_path).exists():
+        ckpt = torch.load(Path(warm_start_path), map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
+    use_amp = device.type == "cuda"
+    guard = GpuLoadGuard(
+        duty_cycle=cfg.duty_cycle,
+        check_interval_steps=80,
+        enabled=(cfg.use_gpu_guard and device.type == "cuda"),
+    )
+
+    best_val_loss = float("inf")
+    best_metrics: dict[str, Any] = {}
+    stale_epochs = 0
+    t0 = time.perf_counter()
+
+    for epoch in range(1, cfg.epochs + 1):
+        model.train()
+        train_loss_sum = 0.0
+        train_n = 0
+
+        for batch in train_loader:
+            guard.begin_step()
+            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            inputs = {k: batch[k] for k in INPUT_KEYS}
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
+                out = model(**inputs)
+                loss = _compute_losses(out, batch, label_smoothing=cfg.label_smoothing)
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.5)
+            optimizer.step()
+            guard.end_step(sync_cuda=True)
+
+            bsz = batch["target_win"].size(0)
+            train_loss_sum += float(loss.detach().item()) * bsz
+            train_n += bsz
+
+        scheduler.step()
+        val_metrics = _eval_loader(model, val_loader, device)
+        train_loss = train_loss_sum / max(1, train_n)
+
+        mark = ""
+        if val_metrics["val_loss"] < best_val_loss - 1e-4:
+            best_val_loss = val_metrics["val_loss"]
+            best_metrics = {
+                **val_metrics,
+                "train_loss": train_loss,
+                "best_epoch": epoch,
+                "train_samples": len(train_ds),
+                "val_samples": len(val_ds),
+            }
+            save_checkpoint(out_checkpoint, model, metrics=best_metrics, epoch=epoch)
+            stale_epochs = 0
+            mark = " *BEST*"
+        else:
+            stale_epochs += 1
+
+        if verbose:
+            print(
+                f"    [Train] Ep {epoch:02d}/{cfg.epochs:02d} | train={train_loss:.4f} | "
+                f"val={val_metrics['val_loss']:.4f} | acc={val_metrics['val_win_acc']*100:5.1f}% | "
+                f"floorMAE={val_metrics['val_floor_mae']:4.1f}F | "
+                f"hpMAE={val_metrics['val_battle_hp_mae']*100:4.1f}% | [{guard.status_str()}]{mark}"
+            )
+
+        if stale_epochs >= cfg.patience:
+            if verbose:
+                print(f"    [Train] Early Stopping (patience={cfg.patience})")
+            break
+
+    best_metrics["elapsed_sec"] = round(time.perf_counter() - t0, 2)
+    return best_metrics

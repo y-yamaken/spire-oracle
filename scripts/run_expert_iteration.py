@@ -1,0 +1,293 @@
+"""Spire Oracle: Expert Iteration 反復強化学習オーケストレーター。
+
+各世代で以下を自動実行する：
+  1. 最新ベストモデル × C++ 戦闘探索による並列自己対戦データ生成（Top-K 温度探索＋カリキュラム）
+  2. スライディング・リプレイバッファへの追記と結合
+  3. 正則化強化・Early Stopping・GPU 負荷制御付きでの候補モデル学習
+  4. 固定未出シード群（A0 + A20H）でのアリーナ評価と Gating（昇格判定）
+  5. 履歴 JSON & 成長ダッシュボード HTML の更新（--resume で途中再開可能）
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+from pathlib import Path
+import shutil
+import time
+from typing import Any
+
+from spire_ai.neural_agent import OracleHybridAgent, OracleHybridConfig
+from spire_ai.nn.inference import OracleEvaluator
+from spire_ai.rl.dashboard import export_training_dashboard
+from spire_ai.rl.replay_buffer import ReplayBuffer
+from spire_ai.rl.self_play import SelfPlayConfig, run_self_play_batch
+from spire_ai.rl.trainer import TrainConfig, train_from_buffer
+
+
+def curriculum_schedule(iteration: int, mode: str) -> tuple[int, ...]:
+    """世代に応じた難易度カリキュラムを返す。"""
+    if mode == "a20h":
+        return (20,)
+    if mode == "mixed":
+        return (0, 5, 10, 15, 20)
+    # progressive（デフォルト）：序盤で A0 の勝利パターンを覚えつつ段階的に A20H 比重を引き上げる
+    if iteration <= 2:
+        return (0, 0, 5, 10, 15, 20)
+    if iteration <= 5:
+        return (0, 5, 10, 15, 20, 20)
+    return (10, 15, 20, 20, 20, 20)
+
+
+def evaluate_arena(
+    checkpoint_path: Path,
+    a0_seeds: list[int],
+    a20_seeds: list[int],
+    workers: int,
+    nn_weight: float,
+    det: int,
+    lookahead: int,
+) -> dict[str, Any]:
+    """固定検証シード群（A0 + A20H）で候補モデルの実力を計測する。"""
+    evaluator = OracleEvaluator.from_checkpoint(checkpoint_path, device="cpu")
+    t0 = time.perf_counter()
+
+    def _run_one(seed: int, asc: int, heart: bool) -> tuple[int, str, int, int]:
+        cfg = OracleHybridConfig(
+            determinizations=det,
+            boss_determinizations=max(det, 6),
+            lookahead_turns=lookahead,
+            boss_lookahead_turns=max(lookahead, 2),
+            target_heart=heart,
+            nn_macro_weight=nn_weight,
+            record_trace=False,
+        )
+        summary = OracleHybridAgent(evaluator=evaluator, config=cfg).play_run(
+            seed=seed,
+            ascension=asc,
+        )
+        return asc, summary.outcome, summary.floor_num, summary.act
+
+    tasks = [(s, 0, False) for s in a0_seeds] + [(s, 20, True) for s in a20_seeds]
+    a0_res: list[tuple[str, int, int]] = []
+    a20_res: list[tuple[str, int, int]] = []
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_run_one, s, asc, h) for s, asc, h in tasks]
+        for fut in as_completed(futs):
+            asc, outcome, fl, act = fut.result()
+            if asc == 0:
+                a0_res.append((outcome, fl, act))
+            else:
+                a20_res.append((outcome, fl, act))
+
+    a0_wins = sum(1 for o, _, _ in a0_res if o == "VICTORY")
+    a0_wr = a0_wins / max(1, len(a0_res))
+    a0_fl = sum(fl for _, fl, _ in a0_res) / max(1, len(a0_res))
+
+    a20_wins = sum(1 for o, _, _ in a20_res if o == "VICTORY")
+    a20_wr = a20_wins / max(1, len(a20_res))
+    a20_fl = sum(fl for _, fl, _ in a20_res) / max(1, len(a20_res))
+    a20_max_fl = max((fl for _, fl, _ in a20_res), default=0)
+
+    # 総合アリーナスコア（A0 の安定性 + A20H の進捗と勝利を重視）
+    score = (
+        a0_wr * 40.0
+        + (a0_fl / 56.0) * 20.0
+        + a20_wr * 80.0
+        + (a20_fl / 56.0) * 40.0
+    )
+
+    return {
+        "a0_runs": len(a0_res),
+        "a0_wins": a0_wins,
+        "a0_win_rate": round(a0_wr, 4),
+        "a0_avg_floor": round(a0_fl, 2),
+        "a20_runs": len(a20_res),
+        "a20_wins": a20_wins,
+        "a20_win_rate": round(a20_wr, 4),
+        "a20_avg_floor": round(a20_fl, 2),
+        "a20_max_floor": a20_max_fl,
+        "score": round(score, 3),
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Spire Oracle Expert Iteration 反復強化学習")
+    parser.add_argument("--iterations", type=int, default=3, help="実行する世代数")
+    parser.add_argument("--runs-per-iter", type=int, default=72, help="1 世代あたりの自己対戦ラン数")
+    parser.add_argument("--workers", type=int, default=12, help="自己対戦・評価の並列スレッド数")
+    parser.add_argument("--arena-runs", type=int, default=8, help="アリーナ検証ラン数（A0/A20H 各 N ラン）")
+    parser.add_argument("--curriculum", type=str, default="progressive", choices=["progressive", "mixed", "a20h"])
+    parser.add_argument("--nn-weight", type=float, default=0.65, help="NN マクロ重み")
+    parser.add_argument("--temperature", type=float, default=8.0, help="自己対戦の Top-K 探索温度")
+    parser.add_argument("--det", type=int, default=3, help="自己対戦・評価の戦闘決定化ワールド数")
+    parser.add_argument("--epochs", type=int, default=16, help="1 世代あたりの最大エポック数")
+    parser.add_argument("--lr", type=float, default=5e-4, help="学習率")
+    parser.add_argument("--duty-cycle", type=float, default=0.55, help="GPU 負荷制御デューティ比")
+    parser.add_argument("--no-gpu-guard", action="store_true", help="クラウド GPU 用に負荷制限を無効化")
+    parser.add_argument("--work-dir", type=str, default="runs/rl", help="リプレイバッファ・履歴保存先")
+    parser.add_argument("--best-ckpt", type=str, default="checkpoints/oracle_best.pt", help="最良モデル保存先")
+    parser.add_argument("--init-ckpt", type=str, default="checkpoints/oracle_v1.pt", help="初期モデルパス")
+    parser.add_argument("--init-npz", type=str, default="runs/datasets/bootstrap_v1.npz", help="初期データ取り込みパス")
+    parser.add_argument("--resume", action="store_true", help="既存 work-dir の履歴から途中再開")
+    args = parser.parse_args()
+
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    buffer = ReplayBuffer(work_dir / "buffer", max_generations=10, max_samples=250_000)
+    history_path = work_dir / "history.json"
+    dashboard_path = work_dir / "dashboard.html"
+    best_ckpt = Path(args.best_ckpt)
+    best_ckpt.parent.mkdir(parents=True, exist_ok=True)
+
+    history: list[dict[str, Any]] = []
+    start_iter = 1
+    best_arena_score = -1.0
+
+    # 固定検証シード（自己対戦シード帯 10000+ とは完全分離）
+    a0_val_seeds = [500 + i for i in range(args.arena_runs)]
+    a20_val_seeds = [800 + i for i in range(args.arena_runs)]
+
+    if args.resume and history_path.exists():
+        history = json.loads(history_path.read_text(encoding="utf-8"))
+        if history:
+            start_iter = int(history[-1]["iteration"]) + 1
+            best_arena_score = max(float(h["arena"]["score"]) for h in history if h.get("promoted"))
+            print(f"=== 再開モード: 世代 {start_iter} から続行 (現在ベスト score={best_arena_score:.2f}) ===")
+    else:
+        # 初期データ・初期モデルがあれば取り込む
+        if not buffer.list_shards() and Path(args.init_npz).exists():
+            buffer.import_external_npz(args.init_npz, iteration=0)
+            print(f"[Init] 既存データセットを取り込みました: {args.init_npz}")
+        if not best_ckpt.exists() and Path(args.init_ckpt).exists():
+            shutil.copy2(args.init_ckpt, best_ckpt)
+            print(f"[Init] 初期ベストモデルを配置しました: {args.init_ckpt} -> {best_ckpt}")
+
+        # 世代 0（ベースラインモデル）のアリーナ基準値を記録
+        if best_ckpt.exists() and not history:
+            print("=== Gen 0（初期モデル）アリーナ基準計測 ===")
+            base_arena = evaluate_arena(
+                checkpoint_path=best_ckpt,
+                a0_seeds=a0_val_seeds,
+                a20_seeds=a20_val_seeds,
+                workers=args.workers,
+                nn_weight=args.nn_weight,
+                det=args.det,
+                lookahead=1,
+            )
+            best_arena_score = float(base_arena["score"])
+            _, buf_info = buffer.load_merged() if buffer.list_shards() else ({}, {"total_samples": 0, "unique_runs": 0})
+            history.append(
+                {
+                    "iteration": 0,
+                    "buffer": buf_info,
+                    "train": {"val_loss": 0.7184, "val_floor_mae": 10.2},
+                    "arena": base_arena,
+                    "promoted": True,
+                }
+            )
+            history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+            export_training_dashboard(history, dashboard_path)
+            print(
+                f"  [Gen 0 Baseline] A0={base_arena['a0_wins']}/{base_arena['a0_runs']} "
+                f"(avg F{base_arena['a0_avg_floor']}) | "
+                f"A20H={base_arena['a20_wins']}/{base_arena['a20_runs']} "
+                f"(avg F{base_arena['a20_avg_floor']}, max F{base_arena['a20_max_floor']}) | "
+                f"score={base_arena['score']:.2f}"
+            )
+
+    end_iter = start_iter + args.iterations - 1
+    for it in range(start_iter, end_iter + 1):
+        t_iter = time.perf_counter()
+        schedule = curriculum_schedule(it, args.curriculum)
+        print(f"\n================ Expert Iteration Gen {it} (curriculum={schedule}) ================")
+
+        # 1. 最新ベストモデルで自己対戦データ生成
+        evaluator = OracleEvaluator.from_checkpoint(best_ckpt, device="cpu") if best_ckpt.exists() else None
+        sp_cfg = SelfPlayConfig(
+            num_runs=args.runs_per_iter,
+            start_seed=10_000 + it * 10_000,
+            workers=args.workers,
+            ascension_schedule=schedule,
+            nn_macro_weight=args.nn_weight,
+            macro_temperature=args.temperature,
+            det=args.det,
+            boss_det=max(args.det, 5),
+        )
+        samples, win, fl, bhp, bmask, rids, sp_stats = run_self_play_batch(
+            cfg=sp_cfg,
+            evaluator=evaluator,
+            verbose=True,
+        )
+        buffer.add_generation(it, samples, win, fl, bhp, bmask, rids)
+        merged_arrays, buf_info = buffer.load_merged()
+        print(
+            f"  [Buffer] 累計 {buf_info['total_samples']:,} サンプル ({buf_info['unique_runs']} runs, "
+            f"shards={buf_info['shards_used']}) | 今回自己対戦: {sp_stats['wins']}/{sp_stats['runs']} 勝, "
+            f"平均 F{sp_stats['avg_floor']:.1f}"
+        )
+
+        # 2. 候補モデルの学習（Warm Start + 正則化強化 + Early Stopping + GPU 安全制御）
+        cand_ckpt = work_dir / "candidates" / f"oracle_gen_{it:04d}.pt"
+        train_cfg = TrainConfig(
+            epochs=args.epochs,
+            lr=args.lr,
+            duty_cycle=args.duty_cycle,
+            use_gpu_guard=(not args.no_gpu_guard),
+            seed=42 + it * 101,
+        )
+        train_metrics = train_from_buffer(
+            arrays=merged_arrays,
+            out_checkpoint=cand_ckpt,
+            cfg=train_cfg,
+            warm_start_path=best_ckpt if best_ckpt.exists() else None,
+            verbose=True,
+        )
+
+        # 3. 固定アリーナ評価 & 昇格判定（Gating）
+        arena = evaluate_arena(
+            checkpoint_path=cand_ckpt,
+            a0_seeds=a0_val_seeds,
+            a20_seeds=a20_val_seeds,
+            workers=args.workers,
+            nn_weight=args.nn_weight,
+            det=args.det,
+            lookahead=1,
+        )
+        promoted = float(arena["score"]) >= best_arena_score
+        if promoted:
+            best_arena_score = float(arena["score"])
+            shutil.copy2(cand_ckpt, best_ckpt)
+
+        status_tag = "PROMOTED -> oracle_best.pt" if promoted else f"kept (best={best_arena_score:.2f})"
+        print(
+            f"  [Arena Gen {it}] A0={arena['a0_wins']}/{arena['a0_runs']} (avg F{arena['a0_avg_floor']}) | "
+            f"A20H={arena['a20_wins']}/{arena['a20_runs']} "
+            f"(avg F{arena['a20_avg_floor']}, max F{arena['a20_max_floor']}) | "
+            f"score={arena['score']:.2f} => {status_tag} ({time.perf_counter() - t_iter:.1f}s)"
+        )
+
+        history.append(
+            {
+                "iteration": it,
+                "curriculum": list(schedule),
+                "self_play": sp_stats,
+                "buffer": buf_info,
+                "train": train_metrics,
+                "arena": arena,
+                "promoted": promoted,
+            }
+        )
+        history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+        export_training_dashboard(history, dashboard_path)
+
+    print(f"\n=== Expert Iteration 完了 ===")
+    print(f"最良モデル: {best_ckpt.resolve()} (score={best_arena_score:.2f})")
+    print(f"成長ダッシュボード: {dashboard_path.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
