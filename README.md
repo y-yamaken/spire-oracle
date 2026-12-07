@@ -16,7 +16,7 @@ Slay the Spire の最高難度 **A20H（Ascension 20 + Heart）** 攻略を目�
 
 - [x] **Phase 0**: `sts_lightspeed` シミュレーター基盤と独自 C++ Python 拡張 `spire_core` の構築
 - [x] **Phase 1**: 戦闘特化探索（Determinized Search）＋簡易マクロ評価による A0 クリア＆思考可視化プロトタイプ
-- [ ] **Phase 2**: キャラ非依存の盤面評価・マクロ NN 導入とブートストラップ学習
+- [x] **Phase 2**: キャラ非依存の盤面評価・マクロ NN 導入とブートストラップ学習
 - [ ] **Phase 3**: クラウド GPU での本格強化学習（A20H 攻略）
 - [ ] **Phase 4**: Steam 版 `CommunicationMod` 連携（自動プレイ / 参謀 UI）＆他キャラ拡張
 
