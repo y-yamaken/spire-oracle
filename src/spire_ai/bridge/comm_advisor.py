@@ -1,0 +1,362 @@
+"""Steam 実ゲーム（CommunicationMod）向けリアルタイム参謀エンジン。
+
+parse_comm_message() で変換した実ゲーム状態に対し、
+学習済み SpireOracleNet による勝率・到達フロア予測と、
+戦術・マクロ評価を組み合わせて、候補手 Top-K の推奨と日本語根拠を返す。
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+from typing import Any
+
+from spire_ai.bridge.comm_parser import CommAction, parse_comm_message
+from spire_ai.env import LegalAction
+from spire_ai.macro import CARD_BASE_SCORE, MacroStrategy, score_card_for_deck
+from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
+
+
+@dataclass
+class AdviceCandidate:
+    """参謀 UI に表示する 1 候補手。"""
+
+    rank: int
+    action_index: int
+    command: str
+    label: str
+    score: float
+    reason: str
+    delta_win_pct: float | None = None
+    expected_hp: float | None = None
+    win_rate: float | None = None
+    pv: list[str] = field(default_factory=list)
+
+
+@dataclass
+class OracleAdvice:
+    """1 場面に対する Spire Oracle の託宣全体。"""
+
+    mode: str  # "STEAM_COMM" or "LIVE_SIM"
+    in_game: bool
+    in_battle: bool
+    screen_state: str
+    act: int
+    floor_num: int
+    cur_hp: int
+    max_hp: int
+    gold: int
+    ascension: int
+    keys: dict[str, bool]
+    deck_size: int
+    relic_count: int
+    win_prob: float | None
+    expected_floor: float | None
+    battle_hp_ratio: float | None
+    best_command: str | None
+    best_action_index: int | None
+    headline: str
+    candidates: list[AdviceCandidate]
+    state: dict[str, Any]
+
+
+class CommAdvisor:
+    """CommunicationMod の実ゲーム状態に対するリアルタイム参謀エンジン。"""
+
+    def __init__(
+        self,
+        evaluator: OracleEvaluator | None = None,
+        target_heart: bool = True,
+    ) -> None:
+        self.evaluator = evaluator
+        self.macro = MacroStrategy(target_heart=target_heart)
+        self._skipped_card_reward_floor: int | None = None
+        self._visited_shop_floor: int | None = None
+
+    def advise(self, comm_msg: dict[str, Any]) -> OracleAdvice:
+        """CommunicationMod JSON を受け取り、推奨手ランキングと NN 予測を返す。"""
+        state, comm_actions = parse_comm_message(comm_msg)
+        if not state.get("in_game", False):
+            return OracleAdvice(
+                mode="STEAM_COMM",
+                in_game=False,
+                in_battle=False,
+                screen_state="MAIN_MENU",
+                act=0,
+                floor_num=0,
+                cur_hp=0,
+                max_hp=1,
+                gold=0,
+                ascension=0,
+                keys={"red": False, "green": False, "blue": False},
+                deck_size=0,
+                relic_count=0,
+                win_prob=None,
+                expected_floor=None,
+                battle_hp_ratio=None,
+                best_command=None,
+                best_action_index=None,
+                headline="Slay the Spire のラン開始を待機しています...",
+                candidates=[],
+                state=state,
+            )
+
+        base_pred: OraclePrediction | None = (
+            self.evaluator.evaluate_state(state) if self.evaluator is not None else None
+        )
+
+        if state["in_battle"]:
+            candidates = self._rank_battle_actions(state, comm_actions)
+        else:
+            candidates = self._rank_macro_actions(state, comm_actions, base_pred)
+
+        best = candidates[0] if candidates else None
+        headline = (
+            f"推奨: {best.label} — {best.reason}"
+            if best is not None
+            else "現在実行可能なコマンドはありません"
+        )
+
+        return OracleAdvice(
+            mode="STEAM_COMM",
+            in_game=True,
+            in_battle=bool(state["in_battle"]),
+            screen_state=str(state["screen_state"]),
+            act=int(state["act"]),
+            floor_num=int(state["floor_num"]),
+            cur_hp=int(state["cur_hp"]),
+            max_hp=int(state["max_hp"]),
+            gold=int(state["gold"]),
+            ascension=int(state["ascension"]),
+            keys=dict(state["keys"]),
+            deck_size=len(state["deck"]),
+            relic_count=len(state["relics"]),
+            win_prob=base_pred.win_prob if base_pred else None,
+            expected_floor=base_pred.expected_floor if base_pred else None,
+            battle_hp_ratio=base_pred.battle_hp_ratio if base_pred else None,
+            best_command=best.command if best else None,
+            best_action_index=best.action_index if best else None,
+            headline=headline,
+            candidates=candidates,
+            state=state,
+        )
+
+    def _rank_macro_actions(
+        self,
+        state: dict[str, Any],
+        comm_actions: list[CommAction],
+        base_pred: OraclePrediction | None,
+    ) -> list[AdviceCandidate]:
+        if not comm_actions:
+            return []
+
+        legal = [
+            LegalAction(
+                index=a.index,
+                bits=int(a.meta.get("next_x", a.index)),
+                is_battle=False,
+                kind=a.kind,
+                label=a.label,
+            )
+            for a in comm_actions
+        ]
+        heur = self.macro.decide(state, legal)
+        heur_map = {c.action_index: c for c in heur.candidates}
+
+        # カード報酬では仮想的にデッキへカードを追加した Afterstate を NN で評価し ΔWin% を算出
+        nn_deltas: dict[int, tuple[float, float]] = {}
+        if self.evaluator is not None and base_pred is not None:
+            after_states: list[dict[str, Any]] = []
+            eval_indices: list[int] = []
+            for a in comm_actions:
+                if a.label.startswith("Pick Card:"):
+                    raw_name = a.label.replace("Pick Card:", "").strip()
+                    sim_s = copy.deepcopy(state)
+                    sim_s["deck"].append(
+                        {
+                            "id": 1,
+                            "name": raw_name.rstrip("+"),
+                            "upgraded": raw_name.endswith("+"),
+                            "upgrade_count": 1 if raw_name.endswith("+") else 0,
+                            "type": 0,
+                            "rarity": 1,
+                        }
+                    )
+                    after_states.append(sim_s)
+                    eval_indices.append(a.index)
+                elif a.label.startswith("Proceed / Skip"):
+                    after_states.append(state)
+                    eval_indices.append(a.index)
+
+            if after_states:
+                preds = self.evaluator.evaluate_states(after_states)
+                for idx, p in zip(eval_indices, preds):
+                    nn_deltas[idx] = (
+                        (p.win_prob - base_pred.win_prob) * 100.0,
+                        p.expected_floor - base_pred.expected_floor,
+                    )
+
+        scored: list[tuple[float, CommAction, str, float | None]] = []
+        floor_num = int(state.get("floor_num", -1))
+        raw_screen = str(state.get("raw_screen_type", "")).upper()
+
+        for a in comm_actions:
+            hc = heur_map[a.index]
+            score = hc.score
+            reason = hc.reason
+            delta_w: float | None = None
+
+            # 同一フロアでカード報酬をすでにスキップ済みなら再度開かない（無限ループ防止）
+            if a.label.startswith("Open Card Reward") and self._skipped_card_reward_floor == floor_num:
+                score = -10.0
+                reason = "このフロアのカード報酬はすでに確認・スキップ済み"
+            elif a.label == "Enter Shop" and self._visited_shop_floor == floor_num:
+                score = -10.0
+                reason = "このフロアのショップはすでに確認済み"
+
+            if a.index in nn_deltas:
+                dw, df = nn_deltas[a.index]
+                delta_w = round(dw, 2)
+                score += dw * 2.5 + df * 1.5
+                reason = f"NN勝率 {dw:+.1f}% / 到達 {df:+.1f}F | {reason}"
+            scored.append((score, a, reason, delta_w))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        # スキップ・退店時のフロア記憶を更新
+        if scored:
+            top_act = scored[0][1]
+            if raw_screen == "CARD_REWARD" and top_act.command == "SKIP":
+                self._skipped_card_reward_floor = floor_num
+            elif raw_screen == "SHOP_SCREEN" and top_act.command in ("LEAVE", "CANCEL", "PROCEED"):
+                self._visited_shop_floor = floor_num
+
+        return [
+            AdviceCandidate(
+                rank=rank,
+                action_index=a.index,
+                command=a.command,
+                label=a.label,
+                score=round(sc, 2),
+                reason=rsn,
+                delta_win_pct=dw,
+            )
+            for rank, (sc, a, rsn, dw) in enumerate(scored[:8], start=1)
+        ]
+
+    def _rank_battle_actions(
+        self,
+        state: dict[str, Any],
+        comm_actions: list[CommAction],
+    ) -> list[AdviceCandidate]:
+        """実ゲームの戦闘手札・敵意図から戦術優先度（リーサル・防御・パワー・脆弱）を計算する。"""
+        if not comm_actions:
+            return []
+
+        battle = state["battle"]
+        incoming = int(battle.get("total_incoming_damage", 0))
+        block = int(battle.get("block", 0))
+        unblocked = max(0, incoming - block)
+        cur_hp = int(state.get("cur_hp", 1))
+        max_hp = max(1, int(state.get("max_hp", 80)))
+        monsters = [m for m in battle.get("monsters", []) if m["alive"]]
+        has_enrage_enemy = any(m.get("enrage", 0) > 0 for m in monsters)
+
+        scored: list[tuple[float, CommAction, str]] = []
+        for a in comm_actions:
+            if a.kind == "END_TURN":
+                sc = -5.0 if unblocked > 0 else 10.0
+                rsn = "残行動がなければターン終了" if unblocked == 0 else f"未軽減被ダメ {unblocked} あり"
+                scored.append((sc, a, rsn))
+                continue
+
+            if a.kind == "POTION":
+                potion = a.meta.get("potion", {})
+                pname = potion.get("name", "Potion")
+                # 致死ダメージ回避やボス戦ならポーション使用を高評価、通常戦は温存
+                if unblocked >= cur_hp or battle.get("is_boss") or battle.get("is_heart"):
+                    sc = 92.0
+                    rsn = f"致死回避/ボス戦のため {pname} を使用推奨"
+                elif cur_hp / max_hp < 0.35 and unblocked >= 10:
+                    sc = 72.0
+                    rsn = f"低HPピンチのため {pname} を検討"
+                else:
+                    sc = 18.0
+                    rsn = "通常戦闘のためポーション温存推奨"
+                scored.append((sc, a, rsn))
+                continue
+
+            if a.kind == "CARD":
+                card = a.meta.get("card", {})
+                target = a.meta.get("target")
+                cname = str(card.get("name", ""))
+                ctype = str(card.get("type", ""))
+                cost = int(card.get("cost_for_turn", 1))
+                base = CARD_BASE_SCORE.get(cname, 55.0)
+                reasons: list[str] = []
+                sc = base
+
+                # パワーカード・ドロー・エナジー加速は序盤ターンに最優先
+                if ctype == "POWER":
+                    sc += 28.0
+                    reasons.append("永続スケーリング優先")
+                elif cname in {"Offering", "Battle Trance", "Master of Strategy", "Seeing Red", "Bloodletting"}:
+                    sc += 30.0
+                    reasons.append("ドロー/エナジー確保を先行")
+                elif cname in {"Bash", "Shockwave", "Uppercut", "Trip", "Thunderclap"}:
+                    sc += 24.0
+                    reasons.append("脆弱/脱力を攻撃より先に付与")
+
+                # 防御系スキル（被弾予定が大きいほど高評価）
+                if ctype == "SKILL":
+                    if has_enrage_enemy:
+                        sc -= 22.0
+                        reasons.append("Enrage敵(Nob)へのスキル減点")
+                    if unblocked > 0 and cname in {
+                        "Impervious", "Flame Barrier", "Shrug It Off", "Power Through",
+                        "True Grit", "Ghostly Armor", "Defend", "Panic Button", "Second Wind",
+                    }:
+                        sc += min(32.0, unblocked * 1.4)
+                        reasons.append(f"被ダメ{unblocked}軽減")
+                    elif unblocked == 0 and cname in {"Defend", "Ghostly Armor"}:
+                        sc -= 25.0
+                        reasons.append("被弾予定なし")
+
+                # ターゲット指定攻撃（低HP撃破・攻撃中の敵を優先）
+                if target is not None:
+                    thp = int(target.get("cur_hp", 999))
+                    if thp <= 12:
+                        sc += 22.0
+                        reasons.append("瀕死撃破で被弾削減")
+                    if target.get("is_attacking"):
+                        sc += 8.0
+                        reasons.append("攻撃意図の敵を優先")
+                    if target.get("vulnerable", 0) > 0:
+                        sc += 10.0
+                        reasons.append("脆弱ターゲットへ1.5倍")
+
+                if cost == 0:
+                    sc += 12.0
+                    reasons.append("0コスト")
+
+                scored.append((sc, a, " / ".join(reasons) if reasons else "戦術基本評価"))
+                continue
+
+            if a.kind == "CONFIRM":
+                scored.append((200.0, a, "手札選択を確定 (CONFIRM)"))
+                continue
+
+            scored.append((50.0, a, "選択アクション"))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [
+            AdviceCandidate(
+                rank=rank,
+                action_index=a.index,
+                command=a.command,
+                label=a.label,
+                score=round(sc, 2),
+                reason=rsn,
+            )
+            for rank, (sc, a, rsn) in enumerate(scored[:8], start=1)
+        ]

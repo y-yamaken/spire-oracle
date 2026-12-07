@@ -1,0 +1,362 @@
+"""Phase 4 ブリッジ（CommunicationMod パーサー / 参謀エンジン / Web API）のユニットテスト。"""
+
+from __future__ import annotations
+
+import json
+
+from spire_ai.bridge.comm_advisor import CommAdvisor
+from spire_ai.bridge.comm_parser import parse_comm_message
+from spire_ai.bridge.sim_session import LiveSimSession
+from spire_ai.bridge.web_server import AdvisorRouter, CommSharedState
+from spire_ai.nn.inference import OracleEvaluator
+from spire_ai.nn.model import OracleModelConfig, SpireOracleNet
+
+
+SAMPLE_COMM_BATTLE = {
+    "in_game": True,
+    "ready_for_command": True,
+    "available_commands": ["play", "potion", "end", "state"],
+    "game_state": {
+        "act": 1,
+        "floor": 6,
+        "ascension_level": 20,
+        "current_hp": 52,
+        "max_hp": 75,
+        "gold": 140,
+        "room_type": "MonsterRoomElite",
+        "screen_type": "NONE",
+        "keys": {"ruby": False, "emerald": False, "sapphire": False},
+        "deck": [
+            {"name": "Strike", "upgrades": 0, "type": "ATTACK", "rarity": "BASIC"},
+            {"name": "Defend", "upgrades": 0, "type": "SKILL", "rarity": "BASIC"},
+            {"name": "Bash", "upgrades": 1, "type": "ATTACK", "rarity": "BASIC"},
+        ],
+        "relics": [{"name": "Burning Blood", "counter": -1}],
+        "potions": [
+            {"id": "Fire Potion", "name": "Fire Potion", "can_use": True, "requires_target": True},
+            {"id": "Potion Slot", "name": "Potion Slot", "can_use": False, "requires_target": False},
+        ],
+        "combat_state": {
+            "turn": 1,
+            "player": {"current_hp": 52, "max_hp": 75, "energy": 3, "block": 0, "powers": []},
+            "hand": [
+                {"name": "Bash+", "upgrades": 1, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                {"name": "Strike", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                {"name": "Defend", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+            ],
+            "draw_pile": [{}, {}, {}],
+            "discard_pile": [],
+            "exhaust_pile": [],
+            "monsters": [
+                {
+                    "name": "Gremlin Nob",
+                    "current_hp": 84,
+                    "max_hp": 84,
+                    "block": 0,
+                    "is_gone": False,
+                    "half_dead": False,
+                    "intent": "ATTACK",
+                    "move_adjusted_damage": 16,
+                    "move_hits": 1,
+                    "powers": [{"id": "Anger", "name": "Enrage", "amount": 2}],
+                }
+            ],
+        },
+    },
+}
+
+SAMPLE_COMM_REWARD = {
+    "in_game": True,
+    "ready_for_command": True,
+    "available_commands": ["choose", "skip", "state"],
+    "game_state": {
+        "act": 1,
+        "floor": 6,
+        "ascension_level": 20,
+        "current_hp": 45,
+        "max_hp": 75,
+        "gold": 170,
+        "room_type": "MonsterRoomElite",
+        "screen_type": "CARD_REWARD",
+        "choice_list": ["corruption", "clash", "anger"],
+        "screen_state": {
+            "cards": [
+                {"name": "Corruption", "upgrades": 0},
+                {"name": "Clash", "upgrades": 0},
+                {"name": "Anger", "upgrades": 0},
+            ]
+        },
+        "keys": {"ruby": False, "emerald": False, "sapphire": False},
+        "deck": [{"name": "Strike", "upgrades": 0, "type": "ATTACK", "rarity": "BASIC"}],
+        "relics": [{"name": "Burning Blood", "counter": -1}],
+        "potions": [],
+    },
+}
+
+
+def test_comm_parser_and_advisor_battle_and_reward() -> None:
+    """CommunicationMod の戦闘(Gremlin Nob)とカード報酬に対して適切な推奨が返ること。"""
+    net = SpireOracleNet(OracleModelConfig(d_model=64, nhead=4, num_layers=2, dim_feedforward=128))
+    evaluator = OracleEvaluator(net, device="cpu")
+    advisor = CommAdvisor(evaluator=evaluator, target_heart=True)
+
+    # 1. 戦闘（Gremlin Nob に対してスキルより Bash+ が優先されること）
+    state_b, acts_b = parse_comm_message(SAMPLE_COMM_BATTLE)
+    assert state_b["in_battle"] is True
+    assert len(acts_b) >= 4
+
+    adv_b = advisor.advise(SAMPLE_COMM_BATTLE)
+    assert adv_b.best_command is not None
+    assert adv_b.win_prob is not None
+    assert "Bash+" in adv_b.candidates[0].label
+
+    # 2. カード報酬（Corruption が最有力候補になること）
+    adv_r = advisor.advise(SAMPLE_COMM_REWARD)
+    assert adv_r.best_command == "CHOOSE 0"
+    assert "Corruption" in adv_r.candidates[0].label
+    assert adv_r.candidates[0].delta_win_pct is not None
+
+    # 3. 日本語クライアントのカード名・イベント文でもエラーなく内部IDで正しく評価できること
+    jp_reward = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "skip"],
+        "game_state": {
+            "act": 1,
+            "floor": 1,
+            "ascension_level": 20,
+            "current_hp": 68,
+            "max_hp": 75,
+            "gold": 99,
+            "room_type": "MonsterRoom",
+            "screen_type": "CARD_REWARD",
+            "choice_list": ["堕落", "クラッシュ", "怒り"],
+            "screen_state": {
+                "cards": [
+                    {"id": "Corruption", "name": "堕落", "upgrades": 0},
+                    {"id": "Clash", "name": "クラッシュ", "upgrades": 0},
+                    {"id": "Anger", "name": "怒り", "upgrades": 0},
+                ]
+            },
+            "keys": {"ruby": False, "emerald": False, "sapphire": False},
+            "deck": [
+                {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "type": "ATTACK", "rarity": "BASIC"},
+                {"id": "Defend_R", "name": "防御", "upgrades": 0, "type": "SKILL", "rarity": "BASIC"},
+            ],
+            "relics": [{"id": "Burning Blood", "name": "燃える血", "counter": -1}],
+            "potions": [],
+        },
+    }
+    adv_jp = advisor.advise(jp_reward)
+    assert adv_jp.best_command == "CHOOSE 0"
+    assert "堕落" in adv_jp.candidates[0].label
+    assert "Corruption" in adv_jp.candidates[0].label
+
+    # 4. COMBAT_REWARD で card をスキップせず必ず開き、スキップ後に戻った場合のみ PROCEED になること
+    combat_reward_only_card = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "proceed"],
+        "game_state": {
+            "act": 1,
+            "floor": 4,
+            "ascension_level": 20,
+            "current_hp": 60,
+            "max_hp": 75,
+            "gold": 120,
+            "room_type": "MonsterRoom",
+            "screen_type": "COMBAT_REWARD",
+            "choice_list": ["card"],
+            "keys": {},
+            "deck": [{"id": "Strike_R", "name": "ストライク", "upgrades": 0}],
+            "relics": [],
+            "potions": [],
+        },
+    }
+    adv_open = advisor.advise(combat_reward_only_card)
+    assert adv_open.best_command == "CHOOSE 0"
+    assert "Open Card Reward" in adv_open.candidates[0].label
+
+    # 3枚とも弱いカード報酬で SKIP を選んだ直後に同じフロアの COMBAT_REWARD に戻ると PROCEED になる
+    weak_cards = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "skip"],
+        "game_state": {
+            "act": 1,
+            "floor": 4,
+            "ascension_level": 20,
+            "current_hp": 60,
+            "max_hp": 75,
+            "gold": 120,
+            "room_type": "MonsterRoom",
+            "screen_type": "CARD_REWARD",
+            "choice_list": ["clash"],
+            "screen_state": {"cards": [{"id": "Clash", "name": "クラッシュ", "upgrades": 0}]},
+            "keys": {},
+            "deck": [{"id": "Strike_R", "name": "ストライク", "upgrades": 0}],
+            "relics": [],
+            "potions": [],
+        },
+    }
+    adv_skip = advisor.advise(weak_cards)
+    assert adv_skip.best_command == "SKIP"
+    adv_after_skip = advisor.advise(combat_reward_only_card)
+    assert adv_after_skip.best_command == "PROCEED"
+
+    # 5. 鍛冶 (GRID for_upgrade=True) でストライクではなく強打(Bash)を選び、確認画面では CONFIRM を選ぶこと
+    smith_grid = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "cancel"],
+        "game_state": {
+            "act": 1,
+            "floor": 7,
+            "ascension_level": 20,
+            "current_hp": 62,
+            "max_hp": 75,
+            "gold": 120,
+            "room_type": "RestRoom",
+            "screen_type": "GRID",
+            "choice_list": ["ストライク", "防御", "強打"],
+            "screen_state": {
+                "for_upgrade": True,
+                "for_purge": False,
+                "for_transform": False,
+                "confirm_up": False,
+                "num_cards": 1,
+                "cards": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0},
+                    {"id": "Bash", "name": "強打", "upgrades": 0},
+                ],
+            },
+            "keys": {},
+            "deck": [],
+            "relics": [],
+            "potions": [],
+        },
+    }
+    adv_smith = advisor.advise(smith_grid)
+    assert adv_smith.best_command == "CHOOSE 2"
+    assert "Bash" in adv_smith.candidates[0].label
+    assert adv_smith.candidates[0].score > adv_smith.candidates[1].score
+
+    smith_confirm = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["confirm", "cancel"],
+        "game_state": {
+            "act": 1,
+            "floor": 7,
+            "ascension_level": 20,
+            "current_hp": 62,
+            "max_hp": 75,
+            "gold": 120,
+            "room_type": "RestRoom",
+            "screen_type": "GRID",
+            "choice_list": [],
+            "screen_state": {
+                "for_upgrade": True,
+                "confirm_up": True,
+                "cards": [],
+            },
+            "keys": {},
+            "deck": [],
+            "relics": [],
+            "potions": [],
+        },
+    }
+    adv_confirm = advisor.advise(smith_confirm)
+    assert adv_confirm.best_command == "CONFIRM"
+
+    # 6. MAP 画面で CommunicationMod の map / next_nodes から DP 先読みスコアが正しく計算されること
+    map_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose"],
+        "game_state": {
+            "act": 1,
+            "floor": 0,
+            "ascension_level": 20,
+            "current_hp": 68,
+            "max_hp": 75,
+            "gold": 99,
+            "room_type": "NeowRoom",
+            "screen_type": "MAP",
+            "choice_list": ["x=1", "x=4"],
+            "screen_state": {
+                "current_node": {"x": -1, "y": -1},
+                "next_nodes": [
+                    {"x": 1, "y": 0, "symbol": "M"},
+                    {"x": 4, "y": 0, "symbol": "M"},
+                ],
+                "boss_available": False,
+            },
+            "map": [
+                # x=1 ルート: M -> R -> E (高価値)
+                {"x": 1, "y": 0, "symbol": "M", "children": [{"x": 1, "y": 1}]},
+                {"x": 1, "y": 1, "symbol": "R", "children": [{"x": 1, "y": 2}]},
+                {"x": 1, "y": 2, "symbol": "E", "children": []},
+                # x=4 ルート: M -> ? -> M (やや低価値)
+                {"x": 4, "y": 0, "symbol": "M", "children": [{"x": 4, "y": 1}]},
+                {"x": 4, "y": 1, "symbol": "?", "children": [{"x": 4, "y": 2}]},
+                {"x": 4, "y": 2, "symbol": "M", "children": []},
+            ],
+            "keys": {},
+            "deck": [],
+            "relics": [],
+            "potions": [],
+        },
+    }
+    adv_map = advisor.advise(map_msg)
+    assert adv_map.candidates[0].score > 0.0
+    assert adv_map.candidates[0].score > adv_map.candidates[1].score
+    assert adv_map.best_command == "CHOOSE 0"
+    assert "DP先読み" in adv_map.candidates[0].reason
+
+
+def test_live_sim_and_comm_web_router_endpoints() -> None:
+    """LIVE SIM / STEAM COMM 参謀ルーターの全エンドポイントが正しく応答すること。"""
+    session = LiveSimSession(
+        checkpoint_path=None,
+        seed=800,
+        ascension=20,
+        target_heart=True,
+        det=2,
+        lookahead=1,
+    )
+    router = AdvisorRouter(sim_session=session)
+
+    status, ctype, html_raw = router.handle_get("/")
+    assert status == 200
+    assert "text/html" in ctype
+    assert "Spire Oracle" in html_raw.decode("utf-8")
+
+    status, _, state_raw = router.handle_get("/api/state")
+    assert status == 200
+    data = json.loads(state_raw.decode("utf-8"))
+    assert data["advice"]["mode"] == "LIVE_SIM"
+    assert len(data["advice"]["candidates"]) >= 1
+
+    status, _, step_raw = router.handle_post("/api/step", {"action_index": None})
+    assert status == 200
+    after = json.loads(step_raw.decode("utf-8"))
+    assert len(after["history"]) == 1
+
+    status, _, reset_raw = router.handle_post("/api/reset", {"seed": 100, "ascension": 0, "target_heart": False})
+    assert status == 200
+    reset_data = json.loads(reset_raw.decode("utf-8"))
+    assert reset_data["meta"]["seed"] == 100
+    assert reset_data["advice"]["ascension"] == 0
+
+    # STEAM COMM 共有状態ルーターの自動プレイ切替とコマンド送信キュー検証
+    comm_state = CommSharedState(has_nn=False, autoplay=False)
+    advisor = CommAdvisor(evaluator=None, target_heart=True)
+    comm_state.update_advice(advisor.advise(SAMPLE_COMM_REWARD))
+    comm_router = AdvisorRouter(comm_state=comm_state)
+
+    status, _, auto_raw = comm_router.handle_post("/api/autoplay", {"enabled": True})
+    assert status == 200
+    assert json.loads(auto_raw.decode("utf-8"))["meta"]["autoplay"] is True
+    assert comm_state.pop_pending_command(timeout=0.1) == "CHOOSE 0"

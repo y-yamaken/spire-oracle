@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Spire Oracle — リアルタイム参謀 UI</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #131c31;
+    --panel-alt: #0f172a;
+    --border: #26344f;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #f97316;
+    --accent-soft: rgba(249, 115, 22, 0.16);
+    --good: #22c55e;
+    --warn: #eab308;
+    --bad: #ef4444;
+    --info: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px;
+    background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", "Yu Gothic UI", system-ui, sans-serif;
+    line-height: 1.45;
+  }
+  .app { max-width: 1280px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.02em; }
+  .mode-badge {
+    font-size: 0.78rem; font-weight: 700; padding: 3px 10px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.16); color: var(--info); border: 1px solid var(--info);
+  }
+  .mode-badge.steam { background: rgba(34, 197, 94, 0.16); color: var(--good); border-color: var(--good); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, input, select {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 12px; font-size: 0.88rem;
+  }
+  button { cursor: pointer; font-weight: 600; transition: 0.15s; }
+  button:hover { border-color: var(--accent); background: #1a2742; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b1120; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.active { background: rgba(34, 197, 94, 0.22); border-color: var(--good); color: var(--good); }
+
+  .top-stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 10px; margin-bottom: 14px;
+  }
+  .stat {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px;
+  }
+  .stat .k { font-size: 0.75rem; color: var(--muted); }
+  .stat .v { font-size: 1.15rem; font-weight: 700; margin-top: 2px; }
+  .bar-bg { height: 7px; background: #1e293b; border-radius: 999px; margin-top: 6px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #f97316, #22c55e); transition: width 0.25s; }
+
+  .layout { display: grid; grid-template-columns: 1.05fr 1.35fr; gap: 14px; }
+  @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 14px; margin-bottom: 14px;
+  }
+  .panel h2 {
+    margin: 0 0 10px; font-size: 0.96rem; color: var(--muted);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .headline {
+    background: var(--accent-soft); border: 1px solid rgba(249, 115, 22, 0.5);
+    border-radius: 10px; padding: 12px 14px; margin-bottom: 12px;
+    font-weight: 700; color: #ffedd5; font-size: 1rem;
+  }
+  .pill-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill {
+    background: var(--panel-alt); border: 1px solid var(--border);
+    border-radius: 7px; padding: 4px 9px; font-size: 0.82rem;
+  }
+  .pill.upgraded { border-color: var(--good); color: #bbf7d0; }
+  .pill.energy { border-color: var(--warn); color: #fef08a; font-weight: 700; }
+  .pill.danger { border-color: var(--bad); color: #fecaca; font-weight: 700; }
+
+  .monster-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 8px; }
+  .monster-card {
+    background: var(--panel-alt); border: 1px solid var(--border);
+    border-radius: 9px; padding: 10px;
+  }
+  .monster-name { font-weight: 700; font-size: 0.92rem; }
+  .intent { font-size: 0.83rem; color: #fca5a5; margin-top: 4px; font-weight: 600; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid #22304b; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.8rem; }
+  tr.cand-row { cursor: pointer; transition: background 0.12s; }
+  tr.cand-row:hover { background: rgba(56, 189, 248, 0.1); }
+  tr.cand-row.top { background: var(--accent-soft); }
+  .rank { font-weight: 800; color: var(--accent); width: 38px; }
+  .pv { font-family: Consolas, monospace; font-size: 0.78rem; color: #cbd5e1; margin-top: 3px; }
+  .reason { color: var(--info); font-size: 0.82rem; }
+  .log-list { font-size: 0.8rem; color: var(--muted); max-height: 180px; overflow-y: auto; }
+  .log-item { padding: 3px 0; border-bottom: 1px dashed #1e293b; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <h1>Spire Oracle</h1>
+      <span id="modeBadge" class="mode-badge">LOADING...</span>
+      <span id="nnBadge" class="pill">NN: --</span>
+    </div>
+    <div class="toolbar" id="simToolbar" style="display:none;">
+      <label style="font-size:0.82rem;color:var(--muted);">Seed
+        <input id="seedInput" type="number" value="800" style="width:88px;margin-left:4px;" />
+      </label>
+      <select id="ascSelect">
+        <option value="20h" selected>A20H (心臓)</option>
+        <option value="20">A20</option>
+        <option value="0">A0</option>
+      </select>
+      <button onclick="resetSim()">新ラン開始</button>
+      <button class="primary" onclick="stepBest()">推奨手を 1 手実行</button>
+      <button onclick="stepMulti(5)">5 手早送り</button>
+      <button id="simAutoBtn" onclick="toggleSimAuto()">自動再生: OFF</button>
+    </div>
+    <div class="toolbar" id="commToolbar" style="display:none;">
+      <button id="commAutoBtn" onclick="toggleCommAuto()">実ゲーム自動プレイ: OFF</button>
+      <button class="primary" onclick="execOneComm()">1 手だけ AI に任せる</button>
+      <button onclick="refreshComm()">状態を再取得 (STATE)</button>
+    </div>
+  </header>
+
+  <div class="top-stats">
+    <div class="stat"><div class="k">進行状況</div><div class="v" id="stFloor">-</div></div>
+    <div class="stat"><div class="k">HP</div><div class="v" id="stHp">-</div></div>
+    <div class="stat"><div class="k">Gold / 鍵</div><div class="v" id="stGold">-</div></div>
+    <div class="stat"><div class="k">デッキ / レリック</div><div class="v" id="stDeck">-</div></div>
+    <div class="stat">
+      <div class="k">SpireOracleNet 予測クリア率</div>
+      <div class="v" id="stWinProb">-</div>
+      <div class="bar-bg"><div id="winBar" class="bar-fill" style="width:0%"></div></div>
+    </div>
+    <div class="stat"><div class="k">予測到達フロア</div><div class="v" id="stExpFloor">-</div></div>
+  </div>
+
+  <div class="layout">
+    <div>
+      <div class="panel" id="battlePanel" style="display:none;">
+        <h2><span>戦闘盤面</span><span id="battleTurn">-</span></h2>
+        <div class="pill-list" id="battleMetrics"></div>
+        <h2 style="margin-top:12px;"><span>手札</span><span id="pileCounts">-</span></h2>
+        <div class="pill-list" id="handList"></div>
+        <h2 style="margin-top:12px;"><span>敵モンスター & 攻撃意図</span></h2>
+        <div class="monster-grid" id="monsterGrid"></div>
+      </div>
+
+      <div class="panel">
+        <h2><span>所持レリック & ポーション</span></h2>
+        <div class="pill-list" id="potionList" style="margin-bottom:8px;"></div>
+        <div class="pill-list" id="relicList"></div>
+      </div>
+
+      <div class="panel">
+        <h2><span>マスターデッキ</span><span id="deckCountLabel">-</span></h2>
+        <div class="pill-list" id="deckList"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="panel">
+        <h2>
+          <span>Spire Oracle の託宣（推奨行動ランキング）</span>
+          <span id="screenLabel" style="color:var(--accent);font-weight:700;">-</span>
+        </h2>
+        <div class="headline" id="headline">読み込み中...</div>
+        <table>
+          <thead>
+            <tr>
+              <th>順位</th>
+              <th>候補行動（クリックで実行可）</th>
+              <th>スコア</th>
+              <th>根拠 / AIの読み筋 (PV)</th>
+            </tr>
+          </thead>
+          <tbody id="candRows"></tbody>
+        </table>
+      </div>
+
+      <div class="panel">
+        <h2><span>直近の行動ログ</span></h2>
+        <div class="log-list" id="logList"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let currentMode = "LIVE_SIM";
+let simAutoTimer = null;
+let busy = false;
+let commAutoplay = false;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+}
+
+async function fetchState() {
+  if (busy) return;
+  try {
+    const res = await fetch("/api/state");
+    const data = await res.json();
+    render(data);
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function stepBest() {
+  await stepAction(null);
+}
+
+async function stepAction(actionIndex) {
+  if (busy) return;
+  busy = true;
+  try {
+    const res = await fetch("/api/step", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action_index: actionIndex}),
+    });
+    const data = await res.json();
+    render(data);
+    if (data.advice && data.advice.state && data.advice.state.done && simAutoTimer) {
+      toggleSimAuto();
+    }
+  } finally {
+    busy = false;
+  }
+}
+
+async function stepMulti(count) {
+  if (busy) return;
+  busy = true;
+  try {
+    const res = await fetch("/api/step_multi", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({count}),
+    });
+    const data = await res.json();
+    render(data);
+  } finally {
+    busy = false;
+  }
+}
+
+async function resetSim() {
+  if (simAutoTimer) toggleSimAuto();
+  const seed = parseInt(document.getElementById("seedInput").value || "800", 10);
+  const val = document.getElementById("ascSelect").value;
+  const asc = val.startsWith("20") ? 20 : 0;
+  const heart = val.endsWith("h");
+  busy = true;
+  try {
+    const res = await fetch("/api/reset", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({seed, ascension: asc, target_heart: heart}),
+    });
+    const data = await res.json();
+    render(data);
+  } finally {
+    busy = false;
+  }
+}
+
+function toggleSimAuto() {
+  const btn = document.getElementById("simAutoBtn");
+  if (simAutoTimer) {
+    clearInterval(simAutoTimer);
+    simAutoTimer = null;
+    btn.textContent = "自動再生: OFF";
+    btn.classList.remove("active");
+  } else {
+    btn.textContent = "自動再生: ON";
+    btn.classList.add("active");
+    simAutoTimer = setInterval(() => { stepBest(); }, 450);
+  }
+}
+
+async function toggleCommAuto() {
+  commAutoplay = !commAutoplay;
+  const res = await fetch("/api/autoplay", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({enabled: commAutoplay}),
+  });
+  const data = await res.json();
+  render(data);
+}
+
+async function execOneComm() {
+  await stepAction(null);
+}
+
+async function refreshComm() {
+  await fetch("/api/refresh", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+  setTimeout(fetchState, 200);
+}
+
+function render(data) {
+  const adv = data.advice;
+  const meta = data.meta || {};
+  if (!adv) return;
+
+  currentMode = adv.mode || "LIVE_SIM";
+  const badge = document.getElementById("modeBadge");
+  badge.textContent = currentMode === "STEAM_COMM" ? "STEAM COMM (実ゲーム連携)" : "LIVE SIM (C++シミュレーター)";
+  badge.className = "mode-badge" + (currentMode === "STEAM_COMM" ? " steam" : "");
+
+  document.getElementById("simToolbar").style.display = currentMode === "LIVE_SIM" ? "flex" : "none";
+  document.getElementById("commToolbar").style.display = currentMode === "STEAM_COMM" ? "flex" : "none";
+  document.getElementById("nnBadge").textContent = meta.has_nn ? "SpireOracleNet: 有効" : "Heuristic + Search";
+
+  if (currentMode === "STEAM_COMM" && typeof meta.autoplay === "boolean") {
+    commAutoplay = meta.autoplay;
+    const btn = document.getElementById("commAutoBtn");
+    btn.textContent = `実ゲーム自動プレイ: ${commAutoplay ? "ON" : "OFF"}`;
+    btn.classList.toggle("active", commAutoplay);
+  }
+
+  document.getElementById("stFloor").textContent = `Act ${adv.act} / F${adv.floor_num} (A${adv.ascension})`;
+  document.getElementById("stHp").textContent = `${adv.cur_hp} / ${adv.max_hp}`;
+  const keys = adv.keys || {};
+  const kStr = (keys.red ? "R" : "-") + (keys.green ? "G" : "-") + (keys.blue ? "B" : "-");
+  document.getElementById("stGold").textContent = `${adv.gold}g / [${kStr}]`;
+  document.getElementById("stDeck").textContent = `${adv.deck_size}枚 / ${adv.relic_count}個`;
+
+  if (adv.win_prob !== null && adv.win_prob !== undefined) {
+    const pct = (adv.win_prob * 100).toFixed(1);
+    document.getElementById("stWinProb").textContent = `${pct}%`;
+    document.getElementById("winBar").style.width = `${Math.min(100, Math.max(0, adv.win_prob * 100))}%`;
+  } else {
+    document.getElementById("stWinProb").textContent = "--";
+  }
+  document.getElementById("stExpFloor").textContent =
+    adv.expected_floor !== null && adv.expected_floor !== undefined
+      ? `F${adv.expected_floor.toFixed(1)}`
+      : "--";
+
+  document.getElementById("screenLabel").textContent = adv.screen_state;
+  document.getElementById("headline").textContent = adv.headline;
+
+  const st = adv.state || {};
+  const bPanel = document.getElementById("battlePanel");
+  if (adv.in_battle && st.battle) {
+    const b = st.battle;
+    bPanel.style.display = "block";
+    document.getElementById("battleTurn").textContent = `Turn ${b.turn}`;
+    document.getElementById("battleMetrics").innerHTML = `
+      <span class="pill energy">エナジー: ${b.energy}</span>
+      <span class="pill">ブロック: ${b.block}</span>
+      <span class="pill ${b.total_incoming_damage > b.block ? 'danger' : ''}">予定被ダメ: ${b.total_incoming_damage}</span>
+      <span class="pill">筋力: ${b.strength} / 敏捷: ${b.dexterity}</span>
+      ${b.vulnerable ? `<span class="pill danger">脆弱:${b.vulnerable}</span>` : ""}
+      ${b.weak ? `<span class="pill danger">脱力:${b.weak}</span>` : ""}
+    `;
+    document.getElementById("pileCounts").textContent =
+      `山札:${b.draw_pile_size} / 捨て札:${b.discard_pile_size} / 廃棄:${b.exhaust_pile_size}`;
+    document.getElementById("handList").innerHTML = (b.hand || []).map(c =>
+      `<span class="pill ${c.upgraded ? 'upgraded' : ''}">[${c.cost_for_turn}] ${esc(c.display_name || c.name)}${c.upgraded ? '+' : ''}</span>`
+    ).join("");
+    document.getElementById("monsterGrid").innerHTML = (b.monsters || []).filter(m => m.alive).map(m => {
+      const hpPct = Math.round((m.cur_hp / Math.max(1, m.max_hp)) * 100);
+      const intent = m.is_attacking && m.intent_damage > 0
+        ? `攻撃予定: ${m.intent_damage} × ${m.intent_hits}`
+        : `非攻撃 / バフ・デバフ`;
+      return `<div class="monster-card">
+        <div class="monster-name">${esc(m.name)}</div>
+        <div style="font-size:0.84rem;">HP ${m.cur_hp}/${m.max_hp} ${m.block ? `(Block ${m.block})` : ""}</div>
+        <div class="bar-bg"><div class="bar-fill" style="width:${hpPct}%;background:#ef4444;"></div></div>
+        <div class="intent">${intent}</div>
+      </div>`;
+    }).join("");
+  } else {
+    bPanel.style.display = "none";
+  }
+
+  document.getElementById("potionList").innerHTML = (st.potions || []).map(p =>
+    `<span class="pill energy">🧪 ${esc(p.name)}</span>`
+  ).join("") || `<span class="pill" style="color:var(--muted);">ポーションなし</span>`;
+
+  document.getElementById("relicList").innerHTML = (st.relics || []).map(r =>
+    `<span class="pill">${esc(r.name)}</span>`
+  ).join("");
+
+  const deck = st.deck || [];
+  document.getElementById("deckCountLabel").textContent = `${deck.length} 枚`;
+  const counts = {};
+  deck.forEach(c => {
+    const key = (c.display_name || c.name) + (c.upgraded ? "+" : "");
+    counts[key] = (counts[key] || 0) + 1;
+  });
+  document.getElementById("deckList").innerHTML = Object.entries(counts).map(([k, v]) =>
+    `<span class="pill ${k.endsWith('+') ? 'upgraded' : ''}">${esc(k)}${v > 1 ? ` ×${v}` : ""}</span>`
+  ).join("");
+
+  const cands = adv.candidates || [];
+  document.getElementById("candRows").innerHTML = cands.map(c => {
+    const pvHtml = (c.pv && c.pv.length > 0)
+      ? `<div class="pv">読み筋: ${esc(c.pv.join(" → "))}</div>`
+      : "";
+    return `<tr class="cand-row ${c.rank === 1 ? 'top' : ''}" onclick="stepAction(${c.action_index})">
+      <td class="rank">#${c.rank}</td>
+      <td><strong>${esc(c.label)}</strong><div style="font-size:0.75rem;color:var(--muted);">${esc(c.command)}</div></td>
+      <td><strong>${c.score}</strong></td>
+      <td><div class="reason">${esc(c.reason)}</div>${pvHtml}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="4" style="color:var(--muted);">候補アクションなし</td></tr>`;
+
+  const logs = (data.history || []).slice().reverse();
+  document.getElementById("logList").innerHTML = logs.map(h =>
+    `<div class="log-item">[Step ${h.step} | F${h.floor} ${esc(h.phase)}] ${esc(h.label)}</div>`
+  ).join("") || `<div class="log-item">履歴はまだありません</div>`;
+}
+
+fetchState();
+// STEAM_COMM モード時は 600ms ごとに最新ゲーム状態をポーリング更新
+setInterval(() => {
+  if (currentMode === "STEAM_COMM") {
+    fetchState();
+  }
+}, 600);
+</script>
+</body>
+</html>

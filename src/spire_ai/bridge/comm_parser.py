@@ -1,0 +1,674 @@
+"""Steam 版 Slay the Spire CommunicationMod JSON メッセージのパーサー。
+
+CommunicationMod が標準入力に送る JSON を、Spire Oracle 共通の状態辞書と
+実行可能なコマンドリスト（PLAY / END / POTION / CHOOSE / PROCEED / SKIP 等）へ変換する。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+from typing import Any
+
+from spire_ai.nn.encoder import CARD_VOCAB_SIZE, MONSTER_VOCAB_SIZE, RELIC_VOCAB_SIZE
+
+
+@dataclass(frozen=True)
+class CommAction:
+    """CommunicationMod へ送信可能な 1 つの行動候補。"""
+
+    index: int
+    command: str
+    kind: str
+    label: str
+    meta: dict[str, Any]
+
+
+def _stable_id(name: str, vocab_size: int) -> int:
+    """名前から決定的な範囲内 ID を生成する（未知カード・Mod カード対応のフォールバック）。"""
+    clean = name.rstrip("+").strip().lower()
+    if not clean:
+        return 0
+    digest = hashlib.blake2b(clean.encode("utf-8", errors="replace"), digest_size=4).digest()
+    return 1 + (int.from_bytes(digest, "little") % max(1, vocab_size - 1))
+
+
+# CommunicationMod の内部カード ID を Spire Oracle の標準英語名へ正規化
+_CARD_ID_ALIAS: dict[str, str] = {
+    "Strike_R": "Strike",
+    "Strike_G": "Strike",
+    "Strike_B": "Strike",
+    "Strike_P": "Strike",
+    "Defend_R": "Defend",
+    "Defend_G": "Defend",
+    "Defend_B": "Defend",
+    "Defend_P": "Defend",
+    "AscendersBane": "Ascender's Bane",
+    "Blood for Blood": "Blood for Blood",
+    "Feel No Pain": "Feel No Pain",
+    "Dark Embrace": "Dark Embrace",
+    "Shrug It Off": "Shrug It Off",
+    "Pommel Strike": "Pommel Strike",
+    "Battle Trance": "Battle Trance",
+    "Flame Barrier": "Flame Barrier",
+    "True Grit": "True Grit",
+    "Power Through": "Power Through",
+    "Second Wind": "Second Wind",
+    "Spot Weakness": "Spot Weakness",
+    "Demon Form": "Demon Form",
+    "Burning Pact": "Burning Pact",
+    "Fiend Fire": "Fiend Fire",
+    "Body Slam": "Body Slam",
+    "Limit Break": "Limit Break",
+    "Double Tap": "Double Tap",
+    "Twin Strike": "Twin Strike",
+    "Sword Boomerang": "Sword Boomerang",
+    "Heavy Blade": "Heavy Blade",
+    "Iron Wave": "Iron Wave",
+    "Ghostly Armor": "Ghostly Armor",
+    "Fire Breathing": "Fire Breathing",
+    "Perfected Strike": "Perfected Strike",
+    "Wild Strike": "Wild Strike",
+    "Reckless Charge": "Reckless Charge",
+    "Infernal Blade": "Infernal Blade",
+    "Dual Wield": "Dual Wield",
+    "Sever Soul": "Sever Soul",
+    "Searing Blow": "Searing Blow",
+    "Seeing Red": "See Red",
+}
+
+
+_MAP_SYMBOL_TO_ROOM: dict[str, str] = {
+    "M": "MONSTER",
+    "E": "ELITE",
+    "R": "REST",
+    "$": "SHOP",
+    "?": "EVENT",
+    "T": "TREASURE",
+    "B": "BOSS",
+}
+
+
+def _parse_map_state(
+    gs: dict[str, Any],
+    screen_state_obj: dict[str, Any],
+) -> dict[str, Any] | None:
+    """CommunicationMod の game_state['map'] を Spire Oracle の 15x7 マップ構造へ変換する。"""
+    raw_map = gs.get("map")
+    if not isinstance(raw_map, list) or not raw_map:
+        return None
+
+    rows: list[list[dict[str, Any]]] = [
+        [
+            {"x": x, "y": y, "room": "NONE", "is_burning": False, "edges": []}
+            for x in range(7)
+        ]
+        for y in range(15)
+    ]
+
+    burning_x = -1
+    burning_y = -1
+    for node in raw_map:
+        if not isinstance(node, dict):
+            continue
+        x = int(node.get("x", -1))
+        y = int(node.get("y", -1))
+        if not (0 <= x < 7 and 0 <= y < 15):
+            continue
+        sym = str(node.get("symbol", "")).upper()
+        room = _MAP_SYMBOL_TO_ROOM.get(sym, "NONE")
+        is_burn = bool(node.get("has_emerald_key", False) or node.get("is_burning", False))
+        if is_burn:
+            burning_x, burning_y = x, y
+        edges: list[int] = []
+        for ch in node.get("children") or []:
+            if isinstance(ch, dict):
+                cx = int(ch.get("x", -1))
+                if 0 <= cx < 7:
+                    edges.append(cx)
+        rows[y][x] = {
+            "x": x,
+            "y": y,
+            "room": room,
+            "is_burning": is_burn,
+            "edges": edges,
+        }
+
+    cur_node = screen_state_obj.get("current_node")
+    if isinstance(cur_node, dict) and cur_node.get("y") is not None:
+        cur_x = int(cur_node.get("x", -1))
+        cur_y = int(cur_node.get("y", -1))
+    else:
+        cur_x, cur_y = -1, -1
+
+    # Act 開始直後（next_nodes が y=0）なら cur_y = -1 に揃える
+    next_nodes = screen_state_obj.get("next_nodes") or []
+    if next_nodes and isinstance(next_nodes[0], dict):
+        first_ny = int(next_nodes[0].get("y", 0))
+        if first_ny == 0:
+            cur_y = -1
+        elif cur_y < 0:
+            cur_y = first_ny - 1
+
+    if screen_state_obj.get("boss_available"):
+        cur_y = 14
+
+    return {
+        "cur_x": cur_x,
+        "cur_y": cur_y,
+        "burning_elite_x": burning_x,
+        "burning_elite_y": burning_y,
+        "rows": rows,
+    }
+
+
+def _extract_map_next_x(
+    screen_state_obj: dict[str, Any],
+    idx: int,
+    raw_choice: str,
+) -> tuple[int, int, str]:
+    """MAP 選択肢 idx の移動先 (x, y, room) を取得する。"""
+    next_nodes = screen_state_obj.get("next_nodes") or []
+    if idx < len(next_nodes) and isinstance(next_nodes[idx], dict):
+        nd = next_nodes[idx]
+        nx = int(nd.get("x", idx))
+        ny = int(nd.get("y", 0))
+        room = _MAP_SYMBOL_TO_ROOM.get(str(nd.get("symbol", "")).upper(), "MONSTER")
+        return nx, ny, room
+    # フォールバック: "x=4" 形式の文字列から抽出
+    if raw_choice.lower().startswith("x="):
+        try:
+            return int(raw_choice.split("=", 1)[1]), 0, "MONSTER"
+        except ValueError:
+            pass
+    return idx, 0, "BOSS" if "boss" in raw_choice.lower() else "MONSTER"
+
+
+def _canonical_card_name(card_obj: dict[str, Any]) -> str:
+    """日本語版クライアントでも内部 ID から標準英語カード名を復元する。"""
+    cid = str(card_obj.get("id", "")).strip()
+    if cid:
+        if cid in _CARD_ID_ALIAS:
+            return _CARD_ID_ALIAS[cid]
+        # Suffix (_R 等) を除去
+        if len(cid) > 2 and cid[-2] == "_":
+            return cid[:-2]
+        return cid
+    return str(card_obj.get("name", "Unknown")).rstrip("+").strip()
+
+
+def _power_amount(powers: list[dict[str, Any]], power_id: str) -> int:
+    for p in powers:
+        if str(p.get("id", "")).lower() == power_id.lower() or str(p.get("name", "")).lower() == power_id.lower():
+            return int(p.get("amount", 0))
+    return 0
+
+
+def _map_screen_type(screen_type: str, in_battle: bool) -> str:
+    if in_battle and screen_type in ("NONE", ""):
+        return "BATTLE"
+    mapping = {
+        "EVENT": "EVENT_SCREEN",
+        "COMBAT_REWARD": "REWARDS",
+        "CARD_REWARD": "REWARDS",
+        "BOSS_REWARD": "BOSS_RELIC_REWARDS",
+        "GRID": "CARD_SELECT",
+        "HAND_SELECT": "CARD_SELECT",
+        "MAP": "MAP_SCREEN",
+        "CHEST": "TREASURE_ROOM",
+        "REST": "REST_ROOM",
+        "SHOP_ROOM": "SHOP_ROOM",
+        "SHOP_SCREEN": "SHOP_ROOM",
+    }
+    return mapping.get(screen_type.upper(), "BATTLE" if in_battle else "INVALID")
+
+
+def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAction]]:
+    """CommunicationMod の 1 メッセージを (Spire Oracle 状態辞書, 候補コマンド一覧) に変換する。"""
+    in_game = bool(msg.get("in_game", False))
+    avail = [str(c).lower() for c in msg.get("available_commands", [])]
+    gs = msg.get("game_state") or {}
+
+    if not in_game or not gs:
+        empty_state = {
+            "done": False,
+            "outcome": "UNDECIDED",
+            "in_game": False,
+            "in_battle": False,
+            "screen_state": "MAIN_MENU",
+            "act": 0,
+            "floor_num": 0,
+            "ascension": 0,
+            "cur_hp": 0,
+            "max_hp": 1,
+            "gold": 0,
+            "keys": {"red": False, "green": False, "blue": False},
+            "deck": [],
+            "relics": [],
+            "potions": [],
+            "potion_capacity": 3,
+        }
+        return empty_state, []
+
+    screen_type = str(gs.get("screen_type", "NONE")).upper()
+    screen_state_obj = gs.get("screen_state") or {}
+    combat = gs.get("combat_state")
+    in_battle = bool(combat) and screen_type in ("NONE", "", "HAND_SELECT")
+    mapped_screen = _map_screen_type(screen_type, in_battle)
+
+    # デッキ・レリック・ポーション変換
+    deck_list: list[dict[str, Any]] = []
+    for c in gs.get("deck", []):
+        disp_name = str(c.get("name", "Unknown"))
+        canon_name = _canonical_card_name(c)
+        upgrades = int(c.get("upgrades", 0))
+        deck_list.append(
+            {
+                "id": _stable_id(canon_name, CARD_VOCAB_SIZE),
+                "name": canon_name,
+                "display_name": disp_name.rstrip("+"),
+                "upgraded": upgrades > 0 or disp_name.endswith("+"),
+                "upgrade_count": upgrades,
+                "type": {"ATTACK": 0, "SKILL": 1, "POWER": 2, "CURSE": 3, "STATUS": 4}.get(
+                    str(c.get("type", "")).upper(), 0
+                ),
+                "rarity": {"COMMON": 0, "UNCOMMON": 1, "RARE": 2, "BASIC": 3}.get(
+                    str(c.get("rarity", "")).upper(), 0
+                ),
+            }
+        )
+
+    relic_list: list[dict[str, Any]] = []
+    for r in gs.get("relics", []):
+        rid_str = str(r.get("id", r.get("name", "Unknown")))
+        rname = str(r.get("name", rid_str))
+        relic_list.append(
+            {
+                "id": _stable_id(rid_str, RELIC_VOCAB_SIZE),
+                "name": rname,
+                "canonical_name": rid_str,
+                "data": int(r.get("counter", 0)),
+            }
+        )
+
+    potion_list: list[dict[str, Any]] = []
+    raw_potions = gs.get("potions", [])
+    for idx, p in enumerate(raw_potions):
+        pid = str(p.get("id", ""))
+        pname = str(p.get("name", pid))
+        if pid == "Potion Slot" or pname == "Potion Slot":
+            continue
+        potion_list.append(
+            {
+                "slot": idx,
+                "id": _stable_id(pname, 64),
+                "name": pname,
+                "can_use": bool(p.get("can_use", False)),
+                "requires_target": bool(p.get("requires_target", False)),
+            }
+        )
+
+    keys_raw = gs.get("keys") or {}
+    state: dict[str, Any] = {
+        "done": screen_type in ("GAME_OVER", "COMPLETE"),
+        "outcome": "VICTORY" if screen_type == "COMPLETE" else ("LOSS" if screen_type == "GAME_OVER" else "UNDECIDED"),
+        "in_game": True,
+        "in_battle": in_battle,
+        "screen_state": mapped_screen,
+        "raw_screen_type": screen_type,
+        "act": int(gs.get("act", 1)),
+        "floor_num": int(gs.get("floor", 0)),
+        "ascension": int(gs.get("ascension_level", 0)),
+        "cur_hp": int(gs.get("current_hp", 0)),
+        "max_hp": max(1, int(gs.get("max_hp", 80))),
+        "gold": int(gs.get("gold", 0)),
+        "boss_id": _stable_id(str(gs.get("act_boss", "")), MONSTER_VOCAB_SIZE),
+        "cur_room": str(gs.get("room_type", "")),
+        "keys": {
+            "red": bool(keys_raw.get("ruby", False)),
+            "green": bool(keys_raw.get("emerald", False)),
+            "blue": bool(keys_raw.get("sapphire", False)),
+        },
+        "deck": deck_list,
+        "relics": relic_list,
+        "potions": potion_list,
+        "potion_capacity": max(1, len(raw_potions)) if raw_potions else 3,
+    }
+
+    actions: list[CommAction] = []
+
+    if in_battle and combat:
+        player = combat.get("player") or {}
+        p_powers = player.get("powers") or []
+        hand_raw = combat.get("hand") or []
+        monsters_raw = combat.get("monsters") or []
+
+        hand_list = []
+        for hc in hand_raw:
+            hname = str(hc.get("name", "Unknown"))
+            canon_hname = _canonical_card_name(hc)
+            upgrades = int(hc.get("upgrades", 0))
+            hand_list.append(
+                {
+                    "id": _stable_id(canon_hname, CARD_VOCAB_SIZE),
+                    "name": canon_hname,
+                    "display_name": hname.rstrip("+"),
+                    "upgraded": upgrades > 0 or hname.endswith("+"),
+                    "cost": int(hc.get("cost", 1)),
+                    "cost_for_turn": int(hc.get("cost", 1)),
+                    "free_to_play_once": int(hc.get("cost", 1)) == 0,
+                    "is_playable": bool(hc.get("is_playable", False)),
+                    "has_target": bool(hc.get("has_target", False)),
+                    "type": str(hc.get("type", "")).upper(),
+                }
+            )
+
+        monster_list = []
+        total_incoming = 0
+        for midx, m in enumerate(monsters_raw):
+            mname = str(m.get("name", "Monster"))
+            is_gone = bool(m.get("is_gone", False))
+            half_dead = bool(m.get("half_dead", False))
+            cur_hp = int(m.get("current_hp", 0))
+            alive = (not is_gone) and cur_hp > 0
+            intent = str(m.get("intent", "NONE")).upper()
+            is_attacking = "ATTACK" in intent
+            dmg = int(m.get("move_adjusted_damage", 0)) if is_attacking else 0
+            hits = max(1, int(m.get("move_hits", 1))) if is_attacking and dmg > 0 else 0
+            if alive and not half_dead and is_attacking and dmg > 0:
+                total_incoming += dmg * hits
+
+            mpowers = m.get("powers") or []
+            monster_list.append(
+                {
+                    "idx": midx,
+                    "id": _stable_id(mname, MONSTER_VOCAB_SIZE),
+                    "name": mname,
+                    "cur_hp": cur_hp,
+                    "max_hp": max(1, int(m.get("max_hp", max(1, cur_hp)))),
+                    "block": int(m.get("block", 0)),
+                    "alive": alive,
+                    "targetable": alive and not half_dead,
+                    "strength": _power_amount(mpowers, "Strength"),
+                    "vulnerable": _power_amount(mpowers, "Vulnerable"),
+                    "weak": _power_amount(mpowers, "Weak"),
+                    "artifact": _power_amount(mpowers, "Artifact"),
+                    "enrage": _power_amount(mpowers, "Anger") + _power_amount(mpowers, "Enrage"),
+                    "is_attacking": is_attacking,
+                    "intent_damage": dmg,
+                    "intent_hits": hits,
+                }
+            )
+
+        state["cur_hp"] = int(player.get("current_hp", state["cur_hp"]))
+        state["max_hp"] = max(1, int(player.get("max_hp", state["max_hp"])))
+        state["battle"] = {
+            "turn": int(combat.get("turn", 1)),
+            "encounter_id": 0,
+            "is_elite": "ELITE" in state["cur_room"].upper(),
+            "is_boss": "BOSS" in state["cur_room"].upper(),
+            "is_heart": any("Heart" in m["name"] for m in monster_list),
+            "energy": int(player.get("energy", 0)),
+            "energy_per_turn": 3,
+            "block": int(player.get("block", 0)),
+            "strength": _power_amount(p_powers, "Strength"),
+            "dexterity": _power_amount(p_powers, "Dexterity"),
+            "artifact": _power_amount(p_powers, "Artifact"),
+            "vulnerable": _power_amount(p_powers, "Vulnerable"),
+            "weak": _power_amount(p_powers, "Weak"),
+            "frail": _power_amount(p_powers, "Frail"),
+            "cards_played_this_turn": int(combat.get("cards_discarded_this_turn", 0)),
+            "hand": hand_list,
+            "draw_pile_size": len(combat.get("draw_pile") or []),
+            "discard_pile_size": len(combat.get("discard_pile") or []),
+            "exhaust_pile_size": len(combat.get("exhaust_pile") or []),
+            "monsters": monster_list,
+            "total_incoming_damage": total_incoming,
+        }
+
+        # 戦闘コマンド列挙
+        if screen_type == "HAND_SELECT":
+            choices = gs.get("choice_list") or []
+            for idx, ch in enumerate(choices):
+                actions.append(
+                    CommAction(
+                        index=len(actions),
+                        command=f"CHOOSE {idx}",
+                        kind="HAND_SELECT",
+                        label=f"手札選択: {ch}",
+                        meta={"choice_index": idx, "card_name": str(ch)},
+                    )
+                )
+            if "confirm" in avail:
+                actions.append(
+                    CommAction(len(actions), "CONFIRM", "CONFIRM", "選択確定 (CONFIRM)", {})
+                )
+        else:
+            if "play" in avail:
+                targetable = [m for m in monster_list if m["targetable"]]
+                for h_i, hc in enumerate(hand_list):
+                    if not hc["is_playable"]:
+                        continue
+                    card_disp = hc.get("display_name", hc["name"]) + ("+" if hc["upgraded"] else "")
+                    if hc["has_target"] and targetable:
+                        for m in targetable:
+                            actions.append(
+                                CommAction(
+                                    index=len(actions),
+                                    command=f"PLAY {h_i + 1} {m['idx']}",
+                                    kind="CARD",
+                                    label=f"Play {card_disp} -> {m['name']} (HP {m['cur_hp']})",
+                                    meta={"hand_idx": h_i, "card": hc, "target": m},
+                                )
+                            )
+                    else:
+                        actions.append(
+                            CommAction(
+                                index=len(actions),
+                                command=f"PLAY {h_i + 1}",
+                                kind="CARD",
+                                label=f"Play {card_disp}",
+                                meta={"hand_idx": h_i, "card": hc, "target": None},
+                            )
+                        )
+
+            if "potion" in avail:
+                targetable = [m for m in monster_list if m["targetable"]]
+                for p in potion_list:
+                    if not p["can_use"]:
+                        continue
+                    if p["requires_target"] and targetable:
+                        for m in targetable:
+                            actions.append(
+                                CommAction(
+                                    index=len(actions),
+                                    command=f"POTION use {p['slot']} {m['idx']}",
+                                    kind="POTION",
+                                    label=f"Use Potion: {p['name']} -> {m['name']}",
+                                    meta={"potion": p, "target": m},
+                                )
+                            )
+                    else:
+                        actions.append(
+                            CommAction(
+                                index=len(actions),
+                                command=f"POTION use {p['slot']}",
+                                kind="POTION",
+                                label=f"Use Potion: {p['name']}",
+                                meta={"potion": p, "target": None},
+                            )
+                        )
+
+            if "end" in avail:
+                actions.append(CommAction(len(actions), "END", "END_TURN", "End Turn", {}))
+    else:
+        # 非戦闘画面の追加メタ情報（MAP = 全体マップ DP 用 / GRID = 鍛冶・削除・変化）
+        if screen_type == "MAP":
+            parsed_map = _parse_map_state(gs, screen_state_obj)
+            if parsed_map is not None:
+                state["map"] = parsed_map
+
+        if screen_type == "GRID":
+            grid_cards = screen_state_obj.get("cards") or []
+            if screen_state_obj.get("for_upgrade"):
+                sel_type = "UPGRADE"
+            elif screen_state_obj.get("for_purge"):
+                sel_type = "REMOVE"
+            elif screen_state_obj.get("for_transform"):
+                sel_type = "TRANSFORM"
+            else:
+                sel_type = "UPGRADE"
+
+            cs_cards = []
+            for gc in grid_cards:
+                canon = _canonical_card_name(gc)
+                disp = str(gc.get("name", canon))
+                upgrades = int(gc.get("upgrades", 0))
+                cs_cards.append(
+                    {
+                        "id": _stable_id(canon, CARD_VOCAB_SIZE),
+                        "name": canon,
+                        "display_name": disp.rstrip("+"),
+                        "upgraded": upgrades > 0 or disp.endswith("+"),
+                    }
+                )
+            state["card_select"] = {
+                "select_type": sel_type,
+                "to_select_count": int(screen_state_obj.get("num_cards", 1)),
+                "confirm_up": bool(screen_state_obj.get("confirm_up", False)),
+                "cards": cs_cards,
+            }
+
+        # 非戦闘画面コマンド列挙
+        choices = gs.get("choice_list") or []
+        if "choose" in avail and choices:
+            for idx, ch in enumerate(choices):
+                ch_str = str(ch)
+                label = _format_non_combat_choice(screen_type, screen_state_obj, idx, ch_str)
+                meta: dict[str, Any] = {"choice_index": idx, "raw_choice": ch_str}
+                if screen_type == "MAP":
+                    nx, ny, room = _extract_map_next_x(screen_state_obj, idx, ch_str)
+                    meta["next_x"] = nx
+                    meta["next_y"] = ny
+                    meta["room"] = room
+                    if room == "BOSS":
+                        label = "Move to Boss"
+                    else:
+                        label = f"Map ({nx},{ny}) {room}"
+                actions.append(
+                    CommAction(
+                        index=len(actions),
+                        command=f"CHOOSE {idx}",
+                        kind=mapped_screen,
+                        label=label,
+                        meta=meta,
+                    )
+                )
+
+        # CONFIRM / PROCEED / SKIP / LEAVE / CANCEL は同時出現し得るため独立 if で全て列挙
+        if "confirm" in avail:
+            actions.append(CommAction(len(actions), "CONFIRM", mapped_screen, "Confirm", {}))
+        if "proceed" in avail:
+            actions.append(CommAction(len(actions), "PROCEED", mapped_screen, "Proceed / Continue", {}))
+        if "skip" in avail:
+            actions.append(CommAction(len(actions), "SKIP", mapped_screen, "Proceed / Skip", {}))
+        if "leave" in avail:
+            actions.append(CommAction(len(actions), "LEAVE", mapped_screen, "Leave Shop", {}))
+        if "cancel" in avail:
+            cancel_lbl = "Leave Shop" if screen_type == "SHOP_SCREEN" else "Cancel"
+            actions.append(CommAction(len(actions), "CANCEL", mapped_screen, cancel_lbl, {}))
+
+    return state, actions
+
+
+def _format_non_combat_choice(
+    screen_type: str,
+    screen_state_obj: dict[str, Any],
+    idx: int,
+    raw_choice: str,
+) -> str:
+    if screen_type == "CARD_REWARD":
+        cards = screen_state_obj.get("cards") or []
+        if idx < len(cards):
+            c = cards[idx]
+            canon = _canonical_card_name(c)
+            disp = str(c.get("name", canon))
+            up = "+" if int(c.get("upgrades", 0)) > 0 and not canon.endswith("+") else ""
+            if disp.rstrip("+") != canon:
+                return f"Pick Card: {canon}{up} ({disp})"
+            return f"Pick Card: {canon}{up}"
+        return f"Pick Card: {raw_choice}"
+    if screen_type == "BOSS_REWARD":
+        relics = screen_state_obj.get("relics") or []
+        if idx < len(relics):
+            r = relics[idx]
+            rid = str(r.get("id", r.get("name", raw_choice)))
+            rdisp = str(r.get("name", rid))
+            if rdisp != rid:
+                return f"Boss Relic: {rid} ({rdisp})"
+            return f"Boss Relic: {rid}"
+        return f"Boss Relic: {raw_choice}"
+    if screen_type == "REST":
+        mapping = {
+            "rest": "Rest (Heal)",
+            "smith": "Smith (Upgrade)",
+            "recall": "Recall (Ruby Key)",
+            "lift": "Lift (Girya)",
+            "dig": "Dig (Shovel)",
+            "toke": "Toke (Peace Pipe)",
+        }
+        return mapping.get(raw_choice.lower(), f"Rest: {raw_choice}")
+    if screen_type == "COMBAT_REWARD":
+        low = raw_choice.lower()
+        if "gold" in low:
+            return f"Take Gold ({raw_choice})"
+        if "card" in low:
+            return f"Open Card Reward ({raw_choice})"
+        if "relic" in low:
+            return f"Take Relic: {raw_choice}"
+        if "potion" in low:
+            return f"Take Potion: {raw_choice}"
+        if "key" in low:
+            return f"Take Key ({raw_choice})"
+        return f"Reward: {raw_choice}"
+    if screen_type == "SHOP_ROOM":
+        if "shop" in raw_choice.lower():
+            return "Enter Shop"
+        return f"Shop Room: {raw_choice}"
+    if screen_type == "SHOP_SCREEN":
+        low = raw_choice.lower()
+        if "purge" in low:
+            cost = screen_state_obj.get("purge_cost", 75)
+            return f"Remove Card ({cost}g)"
+        for c in screen_state_obj.get("cards") or []:
+            if str(c.get("name", "")).lower() == low or str(c.get("id", "")).lower() == low:
+                canon = _canonical_card_name(c)
+                disp = str(c.get("name", canon))
+                price = c.get("price", 0)
+                up = "+" if int(c.get("upgrades", 0)) > 0 and not canon.endswith("+") else ""
+                return f"Buy Card: {canon}{up} ({price}g)" if disp.rstrip("+") == canon else f"Buy Card: {canon}{up} [{disp}] ({price}g)"
+        for r in screen_state_obj.get("relics") or []:
+            if str(r.get("name", "")).lower() == low or str(r.get("id", "")).lower() == low:
+                return f"Buy Relic: {r.get('name', raw_choice)} ({r.get('price', 0)}g)"
+        for p in screen_state_obj.get("potions") or []:
+            if str(p.get("name", "")).lower() == low or str(p.get("id", "")).lower() == low:
+                return f"Buy Potion: {p.get('name', raw_choice)} ({p.get('price', 0)}g)"
+        return f"Shop Choice: {raw_choice}"
+    if screen_type == "MAP":
+        return f"Map Node: {raw_choice}"
+    if screen_type == "EVENT":
+        return f"Event Option #{idx}: {raw_choice}"
+    if screen_type == "GRID":
+        cards = screen_state_obj.get("cards") or []
+        if idx < len(cards):
+            c = cards[idx]
+            canon = _canonical_card_name(c)
+            disp = str(c.get("name", canon))
+            up = "+" if int(c.get("upgrades", 0)) > 0 and not canon.endswith("+") else ""
+            if disp.rstrip("+") != canon:
+                return f"Select Card: {canon}{up} ({disp})"
+            return f"Select Card: {canon}{up}"
+        return f"Select Card: {raw_choice}"
+    if screen_type == "CHEST":
+        return "Open Chest" if "open" in raw_choice.lower() else raw_choice
+    return f"Choose [{idx}]: {raw_choice}"

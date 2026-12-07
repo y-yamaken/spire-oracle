@@ -1,0 +1,222 @@
+"""Spire Oracle リアルタイム参謀 Web サーバー（標準ライブラリのみで動作）。
+
+LIVE_SIM（C++ シミュレーター直結）と STEAM_COMM（CommunicationMod 連携）の
+両方を同一 UI（advisor_ui.html）でサーブする。
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+from typing import Any, Callable
+
+from spire_ai.bridge.comm_advisor import OracleAdvice
+from spire_ai.bridge.sim_session import LiveSimSession
+
+UI_HTML_PATH = Path(__file__).resolve().parent / "advisor_ui.html"
+
+
+class CommSharedState:
+    """CommunicationMod ブリッジスレッドと Web UI スレッド間で状態を共有するコンテナ。"""
+
+    def __init__(self, has_nn: bool, autoplay: bool = False) -> None:
+        self._lock = threading.Lock()
+        self.has_nn = has_nn
+        self.autoplay = autoplay
+        self.latest_advice: OracleAdvice | None = None
+        self.history: list[dict[str, Any]] = []
+        self._pending_command: str | None = None
+        self._cmd_event = threading.Event()
+
+    def update_advice(self, advice: OracleAdvice) -> None:
+        with self._lock:
+            self.latest_advice = advice
+
+    def record_sent_command(self, cmd: str, advice: OracleAdvice | None) -> None:
+        with self._lock:
+            self.history.append(
+                {
+                    "step": len(self.history),
+                    "floor": advice.floor_num if advice else 0,
+                    "phase": advice.screen_state if advice else "COMM",
+                    "label": cmd,
+                }
+            )
+
+    def set_autoplay(self, enabled: bool) -> None:
+        with self._lock:
+            self.autoplay = enabled
+            if enabled and self.latest_advice and self.latest_advice.best_command:
+                self._pending_command = self.latest_advice.best_command
+                self._cmd_event.set()
+
+    def request_command(self, action_index: int | None = None) -> str | None:
+        with self._lock:
+            if not self.latest_advice:
+                return None
+            cmd = self.latest_advice.best_command
+            if action_index is not None:
+                for c in self.latest_advice.candidates:
+                    if c.action_index == action_index:
+                        cmd = c.command
+                        break
+            if cmd:
+                self._pending_command = cmd
+                self._cmd_event.set()
+            return cmd
+
+    def request_raw_command(self, cmd: str) -> None:
+        with self._lock:
+            self._pending_command = cmd
+            self._cmd_event.set()
+
+    def pop_pending_command(self, timeout: float = 0.2) -> str | None:
+        if not self._cmd_event.wait(timeout=timeout):
+            return None
+        with self._lock:
+            cmd = self._pending_command
+            self._pending_command = None
+            self._cmd_event.clear()
+            return cmd
+
+    def get_payload(self) -> dict[str, Any]:
+        with self._lock:
+            if self.latest_advice is None:
+                advice_dict: dict[str, Any] = {
+                    "mode": "STEAM_COMM",
+                    "in_game": False,
+                    "in_battle": False,
+                    "screen_state": "WAITING",
+                    "act": 0,
+                    "floor_num": 0,
+                    "cur_hp": 0,
+                    "max_hp": 1,
+                    "gold": 0,
+                    "ascension": 0,
+                    "keys": {"red": False, "green": False, "blue": False},
+                    "deck_size": 0,
+                    "relic_count": 0,
+                    "win_prob": None,
+                    "expected_floor": None,
+                    "battle_hp_ratio": None,
+                    "best_command": None,
+                    "best_action_index": None,
+                    "headline": "CommunicationMod からの接続を待機しています...",
+                    "candidates": [],
+                    "state": {},
+                }
+            else:
+                advice_dict = asdict(self.latest_advice)
+
+            return {
+                "advice": advice_dict,
+                "history": self.history[-20:],
+                "meta": {
+                    "has_nn": self.has_nn,
+                    "autoplay": self.autoplay,
+                },
+            }
+
+
+class AdvisorRouter:
+    """ソケット非依存の HTTP ルーティング処理（実サーバーと単体テストで共通利用）。"""
+
+    def __init__(
+        self,
+        sim_session: LiveSimSession | None = None,
+        comm_state: CommSharedState | None = None,
+    ) -> None:
+        if sim_session is None and comm_state is None:
+            raise ValueError("sim_session または comm_state のいずれかを指定してください。")
+        self.sim_session = sim_session
+        self.comm_state = comm_state
+        self.html_bytes = UI_HTML_PATH.read_bytes()
+
+    def handle_get(self, path: str) -> tuple[int, str, bytes]:
+        if path in ("/", "/index.html"):
+            return 200, "text/html; charset=utf-8", self.html_bytes
+        if path == "/api/state":
+            payload = (
+                self.sim_session.get_current_payload()
+                if self.sim_session is not None
+                else self.comm_state.get_payload()  # type: ignore[union-attr]
+            )
+            return 200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return 404, "application/json; charset=utf-8", b'{"error":"not found"}'
+
+    def handle_post(self, path: str, body: dict[str, Any]) -> tuple[int, str, bytes]:
+        def _ok(payload: dict[str, Any]) -> tuple[int, str, bytes]:
+            return 200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        if path == "/api/step":
+            aidx = body.get("action_index")
+            if self.sim_session is not None:
+                return _ok(self.sim_session.step_action(aidx))
+            assert self.comm_state is not None
+            self.comm_state.request_command(aidx)
+            return _ok(self.comm_state.get_payload())
+
+        if path == "/api/step_multi" and self.sim_session is not None:
+            return _ok(self.sim_session.step_multiple(int(body.get("count", 5))))
+
+        if path == "/api/reset" and self.sim_session is not None:
+            return _ok(
+                self.sim_session.reset(
+                    seed=int(body.get("seed", 800)),
+                    ascension=int(body.get("ascension", 20)),
+                    target_heart=bool(body.get("target_heart", True)),
+                )
+            )
+
+        if path == "/api/autoplay" and self.comm_state is not None:
+            self.comm_state.set_autoplay(bool(body.get("enabled", False)))
+            return _ok(self.comm_state.get_payload())
+
+        if path == "/api/refresh" and self.comm_state is not None:
+            self.comm_state.request_raw_command("STATE")
+            return _ok(self.comm_state.get_payload())
+
+        return 400, "application/json; charset=utf-8", b'{"error":"unsupported endpoint"}'
+
+
+def create_advisor_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    sim_session: LiveSimSession | None = None,
+    comm_state: CommSharedState | None = None,
+) -> ThreadingHTTPServer:
+    """参謀 UI を提供する ThreadingHTTPServer インスタンスを生成する。"""
+    router = AdvisorRouter(sim_session=sim_session, comm_state=comm_state)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            # CommunicationMod モードで stdout/stderr を汚さないよう静かに処理
+            return
+
+        def _send_raw(self, status: int, content_type: str, raw: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                return {}
+            body = self.rfile.read(length)
+            return json.loads(body.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            status, ctype, raw = router.handle_get(self.path)
+            self._send_raw(status, ctype, raw)
+
+        def do_POST(self) -> None:
+            body = self._read_json()
+            status, ctype, raw = router.handle_post(self.path, body)
+            self._send_raw(status, ctype, raw)
+
+    return ThreadingHTTPServer((host, port), Handler)

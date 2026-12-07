@@ -361,8 +361,10 @@ class MacroStrategy:
                     scored.append(MacroCandidate(a.index, lbl, 250.0, "ポーション枠に空きあり"))
                 else:
                     scored.append(MacroCandidate(a.index, lbl, -20.0, "ポーション枠が満杯"))
+            elif lbl.startswith("Open Card Reward"):
+                scored.append(MacroCandidate(a.index, lbl, 220.0, "カード報酬を開いて候補を確認"))
             elif lbl.startswith("Pick Card:"):
-                raw_name = lbl.replace("Pick Card:", "").strip()
+                raw_name = lbl.replace("Pick Card:", "").strip().split(" (", 1)[0].strip()
                 upgraded = raw_name.endswith("+")
                 card_score, reason = score_card_for_deck(raw_name, upgraded, state)
                 scored.append(MacroCandidate(a.index, lbl, card_score, f"カード評価 {card_score:.1f} ({reason})"))
@@ -414,13 +416,19 @@ class MacroStrategy:
                 return 15.0 if (act == 1 and y <= 4) else 10.0
             return 0.0
 
+        # マップ上に存在する最大 y（通常 Act 1-3 は 14、Act 4 は 2）をゴールとして DP
+        max_y = 0
+        for y in range(15):
+            if any(rows[y][x]["room"] != "NONE" for x in range(7)):
+                max_y = y
+
         # 下から上へ DP で各ノードからボスまでの最大ルート価値を計算
         dp = [[0.0 for _ in range(7)] for _ in range(15)]
-        for y in range(14, -1, -1):
+        for y in range(max_y, -1, -1):
             for x in range(7):
                 node = rows[y][x]
                 val = room_value(node["room"], bool(node["is_burning"]), y)
-                if y == 14:
+                if y == max_y:
                     dp[y][x] = val
                 else:
                     edges = node["edges"]
@@ -433,7 +441,7 @@ class MacroStrategy:
         scored: list[MacroCandidate] = []
         next_y = cur_y + 1
         for a in actions:
-            if cur_y == 14 or next_y >= 15:
+            if cur_y >= max_y or next_y > max_y:
                 scored.append(MacroCandidate(a.index, a.label, 100.0, "Actボスへ進行"))
                 continue
             # GameAction の下位 8bit が nextX
@@ -509,7 +517,7 @@ class MacroStrategy:
             if lbl.startswith("Skip"):
                 scored.append(MacroCandidate(a.index, lbl, 45.0, "デメリット回避のスキップ基準"))
                 continue
-            rname = lbl.replace("Boss Relic:", "").strip()
+            rname = lbl.replace("Boss Relic:", "").strip().split(" (", 1)[0].strip()
             score = BOSS_RELIC_SCORE.get(rname, 65.0)
             reason = f"ボスレリック評価 {score:.0f}"
             if rname == "Snecko Eye" and high_cost_cnt >= 3:
@@ -532,7 +540,9 @@ class MacroStrategy:
         scored: list[MacroCandidate] = []
         for a in actions:
             lbl = a.label
-            if lbl.startswith("Leave Shop"):
+            if lbl.startswith("Enter Shop"):
+                scored.append(MacroCandidate(a.index, lbl, 95.0, "ショップに入って品揃えを確認"))
+            elif lbl.startswith("Leave Shop") or lbl.startswith("Proceed"):
                 scored.append(MacroCandidate(a.index, lbl, 70.0, "無理に買わずゴールド温存"))
             elif lbl.startswith("Remove Card"):
                 if curse_cnt > 0:
@@ -542,9 +552,9 @@ class MacroStrategy:
                 else:
                     scored.append(MacroCandidate(a.index, lbl, 60.0, "削除コストに対して温存寄り"))
             elif lbl.startswith("Buy Card:"):
-                # "Buy Card: Shrug It Off (54g)" からカード名と価格を抽出
+                # "Buy Card: Shrug It Off (54g)" または "Buy Card: Shrug It Off [受け流し] (54g)" からカード名を抽出
                 body = lbl.replace("Buy Card:", "").strip()
-                card_part = body.rsplit("(", 1)[0].strip()
+                card_part = body.rsplit("(", 1)[0].split("[", 1)[0].strip()
                 upgraded = card_part.endswith("+")
                 cscore, reason = score_card_for_deck(card_part, upgraded, state)
                 # ショップ購入は強カードのみ（基準76以上）
@@ -570,16 +580,29 @@ class MacroStrategy:
 
         scored: list[MacroCandidate] = []
         for a in actions:
+            lbl = a.label
+            if lbl == "Confirm" or lbl.startswith("Confirm"):
+                scored.append(MacroCandidate(a.index, lbl, 300.0, "カード選択を確定 (CONFIRM)"))
+                continue
+            if lbl == "Cancel" or lbl.startswith("Proceed") or lbl.startswith("Leave"):
+                scored.append(MacroCandidate(a.index, lbl, -50.0, "キャンセル回避"))
+                continue
+
             idx = int(a.bits & 0xFF)
-            cname = cards[idx]["name"] if idx < len(cards) else a.label
+            if idx < len(cards):
+                cname = cards[idx]["name"]
+                upgraded = bool(cards[idx]["upgraded"])
+            else:
+                raw = lbl.replace("Select Card:", "").strip().split(" (", 1)[0].strip()
+                cname = raw
+                upgraded = raw.endswith("+")
             base_name = _clean_card_name(cname)
-            upgraded = bool(cards[idx]["upgraded"]) if idx < len(cards) else False
 
             if stype in ("UPGRADE", "DUPLICATE", "BOTTLE", "OBTAIN"):
                 prio = UPGRADE_PRIORITY.get(base_name, CARD_BASE_SCORE.get(base_name, 50.0))
                 if stype == "DUPLICATE" and upgraded:
                     prio += 12.0
-                scored.append(MacroCandidate(a.index, a.label, prio, f"{stype}: 優先度 {prio:.0f}"))
+                scored.append(MacroCandidate(a.index, lbl, prio, f"{stype}: 優先度 {prio:.0f}"))
             else:
                 # REMOVE / TRANSFORM / BONFIRE_SPIRITS は弱いカードを優先選択
                 if base_name in {"Ascender's Bane", "Clumsy", "Decay", "Doubt", "Injury", "Normality", "Pain", "Parasite", "Regret", "Shame", "Writhe"}:
@@ -594,7 +617,7 @@ class MacroStrategy:
                 else:
                     val = 100.0 - CARD_BASE_SCORE.get(base_name, 50.0)
                     reason = f"{stype}: 低優先カードを処理"
-                scored.append(MacroCandidate(a.index, a.label, val, reason))
+                scored.append(MacroCandidate(a.index, lbl, val, reason))
 
         return self._finalize(scored)
 

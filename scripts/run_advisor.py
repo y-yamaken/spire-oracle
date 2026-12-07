@@ -1,0 +1,213 @@
+"""Spire Oracle リアルタイム参謀 UI & Steam CommunicationMod ブリッジ統合起動 CLI。
+
+使い方:
+  1. ライブシミュレーター参謀 UI（今すぐブラウザで体験）:
+     python scripts/run_advisor.py --mode sim --port 8765
+
+  2. Steam 版 Slay the Spire (CommunicationMod) 連携モード:
+     config.properties にスラッシュ表記で指定:
+     command=D:/git/slay-the-spire-ai-play/.venv/Scripts/python.exe D:/git/slay-the-spire-ai-play/scripts/run_advisor.py --mode comm --port 8765
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+import sys
+import threading
+import traceback
+import webbrowser
+
+# CommunicationMod から任意の作業ディレクトリ・PYTHONPATH 未設定で起動されても動作するよう解決
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from spire_ai.bridge.comm_advisor import CommAdvisor
+from spire_ai.bridge.sim_session import LiveSimSession
+from spire_ai.bridge.web_server import CommSharedState, create_advisor_server
+from spire_ai.nn.inference import OracleEvaluator
+
+
+def _setup_comm_logger() -> logging.Logger:
+    log_dir = REPO_ROOT / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "comm_bridge.log"
+
+    logger = logging.getLogger("spire_oracle.comm")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    fh = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(fh)
+    return logger
+
+
+def _resolve_checkpoint(path_str: str) -> Path:
+    p = Path(path_str)
+    if p.is_absolute():
+        return p
+    return REPO_ROOT / p
+
+
+def run_sim_mode(args: argparse.Namespace) -> None:
+    ckpt = _resolve_checkpoint(args.checkpoint)
+    session = LiveSimSession(
+        checkpoint_path=ckpt,
+        seed=args.seed,
+        ascension=args.ascension,
+        target_heart=args.heart,
+        det=args.det,
+        lookahead=args.lookahead,
+    )
+    server = create_advisor_server(host=args.host, port=args.port, sim_session=session)
+    url = f"http://{args.host}:{args.port}"
+    print("=== Spire Oracle リアルタイム参謀 UI (LIVE SIM モード) ===")
+    print(f"URL: {url}")
+    print(f"モデル: {ckpt} (loaded={session.evaluator is not None})")
+    print("終了するには Ctrl+C を押してください。")
+    if not args.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def _decode_comm_line(raw: bytes) -> str:
+    """CommunicationMod からの 1 行バイト列を UTF-8 / CP932(Shift-JIS) 自動判定でデコードする。"""
+    try:
+        return raw.decode("utf-8-sig").strip()
+    except UnicodeDecodeError:
+        return raw.decode("cp932", errors="replace").strip()
+
+
+def run_comm_mode(args: argparse.Namespace) -> None:
+    """CommunicationMod と stdin/stdout JSON で通信しつつ、参謀 Web UI を同時起動する。"""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    logger = _setup_comm_logger()
+    logger.info("=== Spire Oracle CommunicationMod Bridge 起動 ===")
+    logger.info("cwd=%s, python=%s, port=%s", Path.cwd(), sys.executable, args.port)
+
+    try:
+        ckpt = _resolve_checkpoint(args.checkpoint)
+        evaluator = OracleEvaluator.from_checkpoint(ckpt, device="cpu") if ckpt.exists() else None
+        logger.info("checkpoint=%s (loaded=%s)", ckpt, evaluator is not None)
+
+        advisor = CommAdvisor(evaluator=evaluator, target_heart=args.heart)
+        shared = CommSharedState(has_nn=(evaluator is not None), autoplay=args.autoplay)
+
+        server = create_advisor_server(host=args.host, port=args.port, comm_state=shared)
+        t_web = threading.Thread(target=server.serve_forever, daemon=True)
+        t_web.start()
+
+        url = f"http://{args.host}:{args.port}"
+        logger.info("参謀 Web UI 起動完了: %s", url)
+        if not args.no_browser:
+            threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+        stdout_lock = threading.Lock()
+
+        def send_comm_line(text: str) -> None:
+            with stdout_lock:
+                sys.stdout.write(text + "\n")
+                sys.stdout.flush()
+
+        # CommunicationMod プロトコル: 起動完了を "ready" で通知
+        send_comm_line("ready")
+        logger.info("CommunicationMod へ 'ready' 送信完了")
+
+        stop_event = threading.Event()
+
+        # Web UI からの即時コマンド送信（1手任せる・候補クリック・STATE再取得・Autoplay ON）
+        def command_sender_loop() -> None:
+            while not stop_event.is_set():
+                cmd = shared.pop_pending_command(timeout=0.1)
+                if cmd:
+                    shared.record_sent_command(cmd, shared.latest_advice)
+                    send_comm_line(cmd)
+                    logger.info("UI経由送信コマンド: %s", cmd)
+
+        t_sender = threading.Thread(target=command_sender_loop, daemon=True)
+        t_sender.start()
+
+        msg_count = 0
+        for raw_line in sys.stdin.buffer:
+            line = _decode_comm_line(raw_line)
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                logger.warning("JSON パース失敗: %s", exc)
+                continue
+
+            msg_count += 1
+            try:
+                advice = advisor.advise(msg)
+                shared.update_advice(advice)
+            except Exception:
+                logger.error("msg#%d 解析中にエラー（継続します）:\n%s", msg_count, traceback.format_exc())
+                continue
+
+            if msg_count <= 5 or msg_count % 20 == 0:
+                logger.info(
+                    "msg#%d in_game=%s screen=%s floor=%s best=%s",
+                    msg_count,
+                    advice.in_game,
+                    advice.screen_state,
+                    advice.floor_num,
+                    advice.best_command,
+                )
+
+            ready_for_cmd = bool(msg.get("ready_for_command", False))
+            if not ready_for_cmd:
+                continue
+
+            if shared.autoplay and advice.best_command:
+                shared.record_sent_command(advice.best_command, advice)
+                send_comm_line(advice.best_command)
+                logger.info("自動プレイ送信コマンド: %s", advice.best_command)
+    except Exception:
+        logger.error("致命的エラーが発生しました:\n%s", traceback.format_exc())
+        raise
+    finally:
+        logger.info("CommunicationMod Bridge 終了")
+        try:
+            stop_event.set()
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Spire Oracle リアルタイム参謀 UI / Steam ブリッジ")
+    parser.add_argument("--mode", choices=["sim", "comm"], default="sim", help="sim=シミュレーターデモ / comm=Steam連携")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Web UI ホスト")
+    parser.add_argument("--port", type=int, default=8765, help="Web UI ポート")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints/oracle_best.pt", help="学習済み NN パス")
+    parser.add_argument("--seed", type=int, default=800, help="[sim] 初期シード")
+    parser.add_argument("--ascension", type=int, default=20, help="[sim] アセンション")
+    parser.add_argument("--heart", action="store_true", default=True, help="心臓ルートを有効化")
+    parser.add_argument("--det", type=int, default=6, help="[sim] 戦闘決定化ワールド数")
+    parser.add_argument("--lookahead", type=int, default=1, help="[sim] 先読みターン数")
+    parser.add_argument("--autoplay", action="store_true", help="[comm] 起動時から自動プレイを有効化")
+    parser.add_argument("--no-browser", action="store_true", help="起動時にブラウザを自動で開かない")
+    args = parser.parse_args()
+
+    if args.mode == "sim":
+        run_sim_mode(args)
+    else:
+        run_comm_mode(args)
+
+
+if __name__ == "__main__":
+    main()

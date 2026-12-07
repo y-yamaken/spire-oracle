@@ -18,7 +18,8 @@ Slay the Spire の最高難度 **A20H（Ascension 20 + Heart）** 攻略を目�
 - [x] **Phase 1**: 戦闘特化探索（Determinized Search）＋簡易マクロ評価による A0 クリア＆思考可視化プロトタイプ
 - [x] **Phase 2**: キャラ非依存の盤面評価・マクロ NN 導入とブートストラップ学習
 - [x] **Phase 3**: Expert Iteration 反復強化学習パイプライン・リプレイバッファ・クラウド GPU オフロード対応
-- [ ] **Phase 4**: Steam 版 `CommunicationMod` 連携（自動プレイ / 参謀 UI）＆他キャラ拡張
+- [x] **Phase 4**: Steam 版 `CommunicationMod` 連携（自動プレイ / リアルタイム参謀 Web UI）
+- [ ] **Phase 5 (Next)**: 大規模学習による A20H 高勝率化 ＆ 他キャラクター（サイレント等）拡張
 
 ## セットアップ & ビルド
 
@@ -49,3 +50,26 @@ $env:PYTHONPATH="src"
 bash scripts/build_core.sh
 ITERATIONS=30 RUNS_PER_ITER=240 bash scripts/run_cloud_train.sh
 ```
+
+## リアルタイム参謀 Web UI & Steam 実ゲーム連携
+
+### 1. ライブシミュレーター参謀 UI（今すぐブラウザで体験）
+
+```powershell
+$env:PYTHONPATH="src"
+.venv\Scripts\python.exe scripts\run_advisor.py --mode sim --port 8765
+# ブラウザで http://127.0.0.1:8765 を開く
+```
+
+### 2. Steam 版 Slay the Spire (`CommunicationMod`) 連携
+
+1. Steam ワークショップ等で **ModTheSpire**, **BaseMod**, **CommunicationMod** を導入します。
+2. `%LOCALAPPDATA%\ModTheSpire\CommunicationMod\config.properties` に以下を設定します（Java の `.properties` は `\` をエスケープするため、必ず `/` スラッシュ表記にします）：
+   ```properties
+   command=D:/git/slay-the-spire-ai-play/.venv/Scripts/python.exe D:/git/slay-the-spire-ai-play/scripts/run_advisor.py --mode comm --port 8765
+   runAtGameStart=true
+   ```
+3. ModTheSpire 経由で Slay the Spire を起動すると、自動でブラウザに参謀 UI（`http://127.0.0.1:8765`）が開きます。
+   - 動作ログは `logs/comm_bridge.log` に出力されます。
+   - デフォルトは**参謀モード**（自分の操作に合わせてリアルタイムに最善手・予測勝率・根拠を表示）。
+   - Web UI 上のボタンで **「1 手だけ AI に任せる」** や **「実ゲーム自動プレイ ON/OFF」** をいつでも切り替えられます。
