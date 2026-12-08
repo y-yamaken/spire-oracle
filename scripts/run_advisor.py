@@ -30,7 +30,11 @@ if str(SRC_DIR) not in sys.path:
 from spire_ai.bridge.comm_advisor import CommAdvisor
 from spire_ai.bridge.sim_session import LiveSimSession
 from spire_ai.bridge.trace_logger import CommTraceLogger
-from spire_ai.bridge.web_server import CommSharedState, create_advisor_server
+from spire_ai.bridge.web_server import (
+    CommSharedState,
+    compute_autoplay_delay_sec,
+    create_advisor_server,
+)
 from spire_ai.nn.inference import OracleEvaluator
 
 
@@ -111,7 +115,11 @@ def run_comm_mode(args: argparse.Namespace) -> None:
         logger.info("checkpoint=%s (loaded=%s)", ckpt, evaluator is not None)
 
         advisor = CommAdvisor(evaluator=evaluator, target_heart=args.heart)
-        shared = CommSharedState(has_nn=(evaluator is not None), autoplay=args.autoplay)
+        shared = CommSharedState(
+            has_nn=(evaluator is not None),
+            autoplay=args.autoplay,
+            autoplay_delay_ms=args.autoplay_delay,
+        )
 
         server = create_advisor_server(host=args.host, port=args.port, comm_state=shared)
         t_web = threading.Thread(target=server.serve_forever, daemon=True)
@@ -158,6 +166,7 @@ def run_comm_mode(args: argparse.Namespace) -> None:
 
         msg_count = 0
         consecutive_comm_errors = 0
+        prev_raw_screen: str | None = None
         for raw_line in sys.stdin.buffer:
             line = _decode_comm_line(raw_line)
             if not line:
@@ -222,14 +231,35 @@ def run_comm_mode(args: argparse.Namespace) -> None:
                 )
 
             ready_for_cmd = bool(msg.get("ready_for_command", False))
+            cur_raw_screen = str((advice.state or {}).get("raw_screen_type", "")).upper()
             sent_cmd: str | None = None
             send_src: str | None = None
             if ready_for_cmd and shared.autoplay and advice.best_command:
-                sent_cmd = advice.best_command
-                send_src = "autoplay"
-                shared.record_sent_command(sent_cmd, advice)
-                send_comm_line(sent_cmd)
-                logger.info("自動プレイ送信コマンド: %s", sent_cmd)
+                expected_ver = shared.get_state_version()
+                delay_sec = compute_autoplay_delay_sec(
+                    advice=advice,
+                    user_delay_ms=shared.autoplay_delay_ms,
+                    prev_raw_screen=prev_raw_screen,
+                )
+                if delay_sec > 0.0:
+                    logger.info(
+                        "自動プレイ待機 %.2fs (screen=%s, prev=%s, user=%dms)",
+                        delay_sec,
+                        cur_raw_screen,
+                        prev_raw_screen,
+                        shared.autoplay_delay_ms,
+                    )
+                if shared.wait_for_autoplay_send(expected_ver, delay_sec, stop_event=stop_event):
+                    sent_cmd = advice.best_command
+                    send_src = "autoplay"
+                    shared.record_sent_command(sent_cmd, advice)
+                    send_comm_line(sent_cmd)
+                    logger.info("自動プレイ送信コマンド: %s", sent_cmd)
+                else:
+                    logger.info("自動プレイ待機中に中断されました (screen=%s)", cur_raw_screen)
+
+            if advice.in_game:
+                prev_raw_screen = cur_raw_screen
 
             trace_logger.record_state(
                 msg_num=msg_count,
@@ -266,6 +296,12 @@ def main() -> None:
     parser.add_argument("--det", type=int, default=6, help="[sim] 戦闘決定化ワールド数")
     parser.add_argument("--lookahead", type=int, default=1, help="[sim] 先読みターン数")
     parser.add_argument("--autoplay", action="store_true", help="[comm] 起動時から自動プレイを有効化")
+    parser.add_argument(
+        "--autoplay-delay",
+        type=int,
+        default=0,
+        help="[comm] 自動プレイ時の操作間ウェイト（ミリ秒、例: 800）。イベント遷移時は最低 1500ms 待機",
+    )
     parser.add_argument("--trace-dir", type=str, default="logs/traces", help="[comm] 実機トレース JSONL の保存ディレクトリ")
     parser.add_argument("--no-trace", action="store_true", help="[comm] 実機トレース JSONL 出力を無効化")
     parser.add_argument("--no-browser", action="store_true", help="起動時にブラウザを自動で開かない")

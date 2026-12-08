@@ -132,6 +132,13 @@
     </div>
     <div class="toolbar" id="commToolbar" style="display:none;">
       <button id="commAutoBtn" onclick="toggleCommAuto()">実ゲーム自動プレイ: OFF</button>
+      <select id="commDelaySelect" onchange="changeCommDelay()" title="自動プレイ時の1手ごとの待機時間（イベント完了時は最低1.5秒待機）">
+        <option value="0">ウェイト: 0.0s (最速)</option>
+        <option value="400">ウェイト: 0.4s (速め)</option>
+        <option value="800">ウェイト: 0.8s (普通)</option>
+        <option value="1500">ウェイト: 1.5s (じっくり)</option>
+        <option value="2500">ウェイト: 2.5s (観戦)</option>
+      </select>
       <button class="primary" onclick="execOneComm()">1 手だけ AI に任せる</button>
       <button onclick="refreshComm()">状態を再取得 (STATE)</button>
     </div>
@@ -299,10 +306,24 @@ function toggleSimAuto() {
 
 async function toggleCommAuto() {
   commAutoplay = !commAutoplay;
+  const delaySel = document.getElementById("commDelaySelect");
+  const delayMs = delaySel ? parseInt(delaySel.value || "0", 10) : 0;
   const res = await fetch("/api/autoplay", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({enabled: commAutoplay}),
+    body: JSON.stringify({enabled: commAutoplay, delay_ms: delayMs}),
+  });
+  const data = await res.json();
+  render(data);
+}
+
+async function changeCommDelay() {
+  const delaySel = document.getElementById("commDelaySelect");
+  const delayMs = delaySel ? parseInt(delaySel.value || "0", 10) : 0;
+  const res = await fetch("/api/autoplay", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({delay_ms: delayMs}),
   });
   const data = await res.json();
   render(data);
@@ -336,6 +357,17 @@ function render(data) {
     const btn = document.getElementById("commAutoBtn");
     btn.textContent = `実ゲーム自動プレイ: ${commAutoplay ? "ON" : "OFF"}`;
     btn.classList.toggle("active", commAutoplay);
+    const delaySel = document.getElementById("commDelaySelect");
+    if (delaySel && typeof meta.autoplay_delay_ms === "number" && document.activeElement !== delaySel) {
+      const targetVal = String(meta.autoplay_delay_ms);
+      if (![...delaySel.options].some(o => o.value === targetVal)) {
+        const opt = document.createElement("option");
+        opt.value = targetVal;
+        opt.textContent = `ウェイト: ${(meta.autoplay_delay_ms / 1000).toFixed(1)}s (カスタム)`;
+        delaySel.appendChild(opt);
+      }
+      delaySel.value = targetVal;
+    }
   }
 
   document.getElementById("stFloor").textContent = `Act ${adv.act} / F${adv.floor_num} (A${adv.ascension})`;

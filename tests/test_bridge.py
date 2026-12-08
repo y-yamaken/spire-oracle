@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 
-from spire_ai.bridge.comm_advisor import CommAdvisor
+from spire_ai.bridge.comm_advisor import CommAdvisor, OracleAdvice
 from spire_ai.bridge.comm_parser import parse_comm_message
 from spire_ai.bridge.sim_session import LiveSimSession
-from spire_ai.bridge.web_server import AdvisorRouter, CommSharedState
+from spire_ai.bridge.web_server import (
+    AdvisorRouter,
+    CommSharedState,
+    EVENT_EFFECT_MIN_DELAY_SEC,
+    compute_autoplay_delay_sec,
+)
 from spire_ai.nn.inference import OracleEvaluator
 from spire_ai.nn.model import OracleModelConfig, SpireOracleNet
 
@@ -1380,5 +1387,57 @@ def test_combat_potion_card_reward_does_not_skip_post_combat_reward() -> None:
     assert adv_skip2.best_command == "SKIP"
     adv_done = advisor.advise(post_combat_two_cards)
     assert adv_done.best_command == "PROCEED"
+
+
+def test_autoplay_delay_event_effect_guard_and_web_api() -> None:
+    """イベント遷移時のエフェクト完了最低待機と、Web API からのウェイト変更・待機キャンセルを検証する。"""
+    def _dummy_advice(raw_screen: str) -> OracleAdvice:
+        return OracleAdvice(
+            mode="STEAM_COMM", in_game=True, in_battle=(raw_screen == "NONE"),
+            screen_state=raw_screen, act=2, floor_num=31, cur_hp=40, max_hp=40,
+            gold=100, ascension=20, keys={"red": False, "green": False, "blue": False},
+            deck_size=24, relic_count=10, win_prob=None, expected_floor=None,
+            battle_hp_ratio=None, best_command="CHOOSE 0", best_action_index=0,
+            headline="test", candidates=[], state={"raw_screen_type": raw_screen},
+        )
+
+    # 通常戦闘はユーザー指定ウェイトそのまま
+    assert compute_autoplay_delay_sec(_dummy_advice("NONE"), 0, "NONE") == 0.0
+    assert compute_autoplay_delay_sec(_dummy_advice("NONE"), 1500, "NONE") == 1.5
+
+    # イベント結果直後（EVENT -> EVENT, EVENT -> MAP）は 0ms 指定でも最低 1.5s 確保
+    assert compute_autoplay_delay_sec(_dummy_advice("EVENT"), 0, "EVENT") == EVENT_EFFECT_MIN_DELAY_SEC
+    assert compute_autoplay_delay_sec(_dummy_advice("MAP"), 0, "EVENT") == EVENT_EFFECT_MIN_DELAY_SEC
+    assert compute_autoplay_delay_sec(_dummy_advice("EVENT"), 2500, "EVENT") == 2.5
+
+    # Web API (/api/autoplay) で enabled を変えずに delay_ms だけリアルタイム更新できること
+    shared = CommSharedState(has_nn=False, autoplay=False, autoplay_delay_ms=0)
+    shared.update_advice(_dummy_advice("NONE"))
+    router = AdvisorRouter(comm_state=shared)
+
+    status, _, raw = router.handle_post("/api/autoplay", {"delay_ms": 1500})
+    assert status == 200
+    payload = json.loads(raw.decode("utf-8"))
+    assert payload["meta"]["autoplay"] is False
+    assert payload["meta"]["autoplay_delay_ms"] == 1500
+
+    # 待機中に autoplay=False に切り替えると即座に中断して False を返すこと
+    shared.set_autoplay(enabled=True)
+    shared.update_advice(_dummy_advice("EVENT"))
+    ver = shared.get_state_version()
+
+    def _cancel_soon() -> None:
+        time.sleep(0.08)
+        shared.set_autoplay(enabled=False)
+
+    t = threading.Thread(target=_cancel_soon, daemon=True)
+    t.start()
+    t0 = time.monotonic()
+    ok = shared.wait_for_autoplay_send(ver, delay_sec=1.5)
+    elapsed = time.monotonic() - t0
+    t.join(timeout=1.0)
+    assert ok is False
+    assert elapsed < 0.6
+
 
 

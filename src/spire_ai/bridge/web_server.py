@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable
 
 from spire_ai.bridge.comm_advisor import OracleAdvice
@@ -18,14 +19,45 @@ from spire_ai.bridge.sim_session import LiveSimSession
 
 UI_HTML_PATH = Path(__file__).resolve().parent / "advisor_ui.html"
 
+# イベントでのカード獲得（ShowCardAndObtainEffect 等）や変化・強化アニメーション完了前に
+# 次の部屋へ遷移して獲得カードが消滅するのを防ぐための最低待機秒数
+EVENT_EFFECT_MIN_DELAY_SEC = 1.5
+
+
+def compute_autoplay_delay_sec(
+    advice: OracleAdvice,
+    user_delay_ms: int,
+    prev_raw_screen: str | None = None,
+) -> float:
+    """実ゲーム自動プレイ時の待機秒数を算出する。
+
+    通常時はユーザー指定のウェイト（user_delay_ms）を適用しつつ、
+    イベント結果直後の遷移（ShowCardAndObtainEffect 等が進行し得る場面）では
+    設定値に関わらず最低 EVENT_EFFECT_MIN_DELAY_SEC 秒を確保する。
+    """
+    base_sec = max(0.0, min(10.0, float(user_delay_ms) / 1000.0))
+    st = advice.state if isinstance(advice.state, dict) else {}
+    raw_screen = str(st.get("raw_screen_type", "")).upper()
+    prev = (prev_raw_screen or "").upper()
+
+    needs_effect_wait = (
+        (raw_screen == "EVENT" and prev == "EVENT")
+        or (raw_screen == "MAP" and prev in ("EVENT", "GRID", "REST"))
+        or (raw_screen == "COMBAT_REWARD" and prev in ("CARD_REWARD", "GRID"))
+    )
+    if needs_effect_wait:
+        return max(base_sec, EVENT_EFFECT_MIN_DELAY_SEC)
+    return base_sec
+
 
 class CommSharedState:
     """CommunicationMod ブリッジスレッドと Web UI スレッド間で状態を共有するコンテナ。"""
 
-    def __init__(self, has_nn: bool, autoplay: bool = False) -> None:
+    def __init__(self, has_nn: bool, autoplay: bool = False, autoplay_delay_ms: int = 0) -> None:
         self._lock = threading.Lock()
         self.has_nn = has_nn
         self.autoplay = autoplay
+        self.autoplay_delay_ms = max(0, min(10000, int(autoplay_delay_ms)))
         self.latest_advice: OracleAdvice | None = None
         self.history: list[dict[str, Any]] = []
         self._pending_command: str | None = None
@@ -61,18 +93,49 @@ class CommSharedState:
                 }
             )
 
-    def set_autoplay(self, enabled: bool) -> None:
+    def set_autoplay(self, enabled: bool | None = None, delay_ms: int | None = None) -> None:
         with self._lock:
-            self.autoplay = enabled
-            if (
-                enabled
-                and self.latest_advice
-                and self.latest_advice.best_command
-                and self._sent_state_version != self._state_version
-            ):
-                self._pending_command = self.latest_advice.best_command
-                self._sent_state_version = self._state_version
-                self._cmd_event.set()
+            if delay_ms is not None:
+                self.autoplay_delay_ms = max(0, min(10000, int(delay_ms)))
+            if enabled is not None:
+                self.autoplay = enabled
+                if (
+                    enabled
+                    and self.latest_advice
+                    and self.latest_advice.best_command
+                    and self._sent_state_version != self._state_version
+                ):
+                    self._pending_command = self.latest_advice.best_command
+                    self._sent_state_version = self._state_version
+                    self._cmd_event.set()
+
+    def get_state_version(self) -> int:
+        with self._lock:
+            return self._state_version
+
+    def wait_for_autoplay_send(
+        self,
+        expected_version: int,
+        delay_sec: float,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """指定秒数だけ待機し、そのまま自動送信してよいか返す。
+
+        待機中に自動プレイが OFF にされたり、手動操作や新盤面で状態が進んだ場合は即座に中断して False を返す。
+        """
+        deadline = time.monotonic() + max(0.0, delay_sec)
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            with self._lock:
+                if not self.autoplay:
+                    return False
+                if self._state_version != expected_version or self._sent_state_version == expected_version:
+                    return False
+            remain = deadline - time.monotonic()
+            if remain <= 0.0:
+                return True
+            time.sleep(min(0.05, remain))
 
     def request_command(self, action_index: int | None = None) -> str | None:
         with self._lock:
@@ -142,6 +205,7 @@ class CommSharedState:
                 "meta": {
                     "has_nn": self.has_nn,
                     "autoplay": self.autoplay,
+                    "autoplay_delay_ms": self.autoplay_delay_ms,
                 },
             }
 
@@ -201,7 +265,9 @@ class AdvisorRouter:
             )
 
         if path == "/api/autoplay" and self.comm_state is not None:
-            self.comm_state.set_autoplay(bool(body.get("enabled", False)))
+            enabled = bool(body["enabled"]) if "enabled" in body else None
+            delay_ms = int(body["delay_ms"]) if "delay_ms" in body else None
+            self.comm_state.set_autoplay(enabled=enabled, delay_ms=delay_ms)
             return _ok(self.comm_state.get_payload())
 
         if path == "/api/refresh" and self.comm_state is not None:
