@@ -28,14 +28,17 @@ def compute_autoplay_delay_sec(
     advice: OracleAdvice,
     user_delay_ms: int,
     prev_raw_screen: str | None = None,
+    macro_delay_ms: int | None = None,
 ) -> float:
     """実ゲーム自動プレイ時の待機秒数を算出する。
 
-    通常時はユーザー指定のウェイト（user_delay_ms）を適用しつつ、
+    戦闘中は user_delay_ms、非戦闘（報酬・マップ・イベント・ショップ等）は
+    macro_delay_ms（未指定時は user_delay_ms）を適用しつつ、
     イベント結果直後の遷移（ShowCardAndObtainEffect 等が進行し得る場面）では
     設定値に関わらず最低 EVENT_EFFECT_MIN_DELAY_SEC 秒を確保する。
     """
-    base_sec = max(0.0, min(10.0, float(user_delay_ms) / 1000.0))
+    selected_ms = user_delay_ms if (advice.in_battle or macro_delay_ms is None) else macro_delay_ms
+    base_sec = max(0.0, min(10.0, float(selected_ms) / 1000.0))
     st = advice.state if isinstance(advice.state, dict) else {}
     raw_screen = str(st.get("raw_screen_type", "")).upper()
     prev = (prev_raw_screen or "").upper()
@@ -53,11 +56,22 @@ def compute_autoplay_delay_sec(
 class CommSharedState:
     """CommunicationMod ブリッジスレッドと Web UI スレッド間で状態を共有するコンテナ。"""
 
-    def __init__(self, has_nn: bool, autoplay: bool = False, autoplay_delay_ms: int = 0) -> None:
+    def __init__(
+        self,
+        has_nn: bool,
+        autoplay: bool = False,
+        autoplay_delay_ms: int = 0,
+        macro_delay_ms: int = 1200,
+        overlay_enabled: bool = True,
+        on_overlay_toggle: Callable[[bool], None] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self.has_nn = has_nn
         self.autoplay = autoplay
         self.autoplay_delay_ms = max(0, min(10000, int(autoplay_delay_ms)))
+        self.macro_delay_ms = max(0, min(10000, int(macro_delay_ms)))
+        self.overlay_enabled = bool(overlay_enabled)
+        self._on_overlay_toggle = on_overlay_toggle
         self.latest_advice: OracleAdvice | None = None
         self.history: list[dict[str, Any]] = []
         self._pending_command: str | None = None
@@ -93,10 +107,25 @@ class CommSharedState:
                 }
             )
 
-    def set_autoplay(self, enabled: bool | None = None, delay_ms: int | None = None) -> None:
+    def set_autoplay(
+        self,
+        enabled: bool | None = None,
+        delay_ms: int | None = None,
+        macro_delay_ms: int | None = None,
+        overlay_enabled: bool | None = None,
+    ) -> None:
+        cb: Callable[[bool], None] | None = None
+        cb_val: bool | None = None
         with self._lock:
             if delay_ms is not None:
                 self.autoplay_delay_ms = max(0, min(10000, int(delay_ms)))
+            if macro_delay_ms is not None:
+                self.macro_delay_ms = max(0, min(10000, int(macro_delay_ms)))
+            if overlay_enabled is not None:
+                self.overlay_enabled = bool(overlay_enabled)
+                if self._on_overlay_toggle is not None:
+                    cb = self._on_overlay_toggle
+                    cb_val = self.overlay_enabled
             if enabled is not None:
                 self.autoplay = enabled
                 if (
@@ -108,6 +137,8 @@ class CommSharedState:
                     self._pending_command = self.latest_advice.best_command
                     self._sent_state_version = self._state_version
                     self._cmd_event.set()
+        if cb is not None and cb_val is not None:
+            cb(cb_val)
 
     def get_state_version(self) -> int:
         with self._lock:
@@ -206,6 +237,8 @@ class CommSharedState:
                     "has_nn": self.has_nn,
                     "autoplay": self.autoplay,
                     "autoplay_delay_ms": self.autoplay_delay_ms,
+                    "macro_delay_ms": self.macro_delay_ms,
+                    "overlay_enabled": self.overlay_enabled,
                 },
             }
 
@@ -267,7 +300,14 @@ class AdvisorRouter:
         if path == "/api/autoplay" and self.comm_state is not None:
             enabled = bool(body["enabled"]) if "enabled" in body else None
             delay_ms = int(body["delay_ms"]) if "delay_ms" in body else None
-            self.comm_state.set_autoplay(enabled=enabled, delay_ms=delay_ms)
+            macro_delay_ms = int(body["macro_delay_ms"]) if "macro_delay_ms" in body else None
+            overlay_enabled = bool(body["overlay_enabled"]) if "overlay_enabled" in body else None
+            self.comm_state.set_autoplay(
+                enabled=enabled,
+                delay_ms=delay_ms,
+                macro_delay_ms=macro_delay_ms,
+                overlay_enabled=overlay_enabled,
+            )
             return _ok(self.comm_state.get_payload())
 
         if path == "/api/refresh" and self.comm_state is not None:

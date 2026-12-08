@@ -6,8 +6,9 @@ import json
 import threading
 import time
 
-from spire_ai.bridge.comm_advisor import CommAdvisor, OracleAdvice
+from spire_ai.bridge.comm_advisor import AdviceCandidate, CommAdvisor, OracleAdvice
 from spire_ai.bridge.comm_parser import parse_comm_message
+from spire_ai.bridge.game_overlay import GameOverlay, compute_overlay_markers
 from spire_ai.bridge.sim_session import LiveSimSession
 from spire_ai.bridge.web_server import (
     AdvisorRouter,
@@ -1528,6 +1529,131 @@ def test_cpp_search_flex_dominance_boss_lookahead_and_enrage_exception() -> None
     }
     adv_nob = advisor.advise(nob_msg)
     assert adv_nob.best_command == "PLAY 2 0"  # Enrage 誘発を避けて Strike のみ実行
+
+
+def test_overlay_markers_and_separate_battle_macro_delays() -> None:
+    """透過オーバーレイの印座標生成・戦闘/非戦闘ウェイト分離・オーバーレイON/OFF連携を検証する。"""
+    def _mk_advice(
+        raw_screen: str,
+        in_battle: bool,
+        best_cmd: str,
+        cands: list[AdviceCandidate],
+        extra_state: dict | None = None,
+    ) -> OracleAdvice:
+        st = {"raw_screen_type": raw_screen}
+        if extra_state:
+            st.update(extra_state)
+        return OracleAdvice(
+            mode="STEAM_COMM", in_game=True, in_battle=in_battle,
+            screen_state=raw_screen, act=2, floor_num=25, cur_hp=60, max_hp=75,
+            gold=150, ascension=20, keys={"red": False, "green": False, "blue": False},
+            deck_size=20, relic_count=8, win_prob=None, expected_floor=None,
+            battle_hp_ratio=None, best_command=best_cmd, best_action_index=0,
+            headline="test", candidates=cands, state=st,
+        )
+
+    # 1. 戦闘中: PLAY 2 1 -> 手札枠 + 敵ターゲット枠の 2 つが生成される
+    battle_adv = _mk_advice(
+        "NONE", True, "PLAY 2 1",
+        [AdviceCandidate(rank=1, action_index=0, command="PLAY 2 1", label="Play 強打+ -> ビャード", score=100.0, reason="期待残HP 60.0")],
+        extra_state={
+            "battle": {
+                "hand": [{"name": "Strike"}, {"name": "Bash"}, {"name": "Defend"}],
+                "monsters": [{"idx": 0, "alive": True}, {"idx": 1, "alive": True}],
+            }
+        },
+    )
+    ov_battle = compute_overlay_markers(battle_adv, is_autoplay=True, delay_sec=0.4)
+    assert ov_battle is not None
+    assert len(ov_battle.boxes) == 2
+    assert "▼ [2]" in ov_battle.boxes[0].tag
+    assert "TARGET" in ov_battle.boxes[1].tag
+    assert "0.4s後" in ov_battle.title
+
+    # 2. カード報酬 (3択): CHOOSE 1 -> 中央カードに枠が生成される
+    card_adv = _mk_advice(
+        "CARD_REWARD", False, "CHOOSE 1",
+        [
+            AdviceCandidate(rank=1, action_index=1, command="CHOOSE 1", label="Pick Card: Shockwave (衝撃波)", score=84.0, reason="NN勝率 +1.2%"),
+            AdviceCandidate(rank=2, action_index=0, command="CHOOSE 0", label="Pick Card: Strike", score=40.0, reason=""),
+            AdviceCandidate(rank=3, action_index=2, command="CHOOSE 2", label="Pick Card: Defend", score=40.0, reason=""),
+        ],
+    )
+    ov_card = compute_overlay_markers(card_adv, is_autoplay=True, delay_sec=1.2)
+    assert ov_card is not None
+    assert len(ov_card.boxes) == 1
+    assert 0.40 <= (ov_card.boxes[0].x1 + ov_card.boxes[0].x2) / 2.0 <= 0.60
+
+    # 3. マップ画面: 横列ガイド＋縦ガイド線＋予測マス枠が生成される
+    map_adv = _mk_advice(
+        "MAP", False, "CHOOSE 0",
+        [AdviceCandidate(rank=1, action_index=0, command="CHOOSE 0", label="Map (5,4) ELITE", score=95.0, reason="DP先読み")],
+    )
+    ov_map = compute_overlay_markers(map_adv, is_autoplay=True, delay_sec=1.2)
+    assert ov_map is not None
+    assert "右端" in ov_map.title and "列 6/7" in ov_map.title
+    assert len(ov_map.lines) == 1
+    assert len(ov_map.boxes) == 1
+
+    # 3b. 右の敵撃破後に左の敵(idx=0)だけ残った場合も元の左スロット座標(x<0.62)を維持すること
+    left_rem_adv = _mk_advice(
+        "NONE", True, "PLAY 1 0",
+        [AdviceCandidate(rank=1, action_index=0, command="PLAY 1 0", label="Play ストライク -> スライムS", score=100.0, reason="")],
+        extra_state={
+            "battle": {
+                "hand": [{"name": "Strike"}],
+                "monsters": [{"idx": 0, "alive": True}, {"idx": 1, "alive": False}],
+            }
+        },
+    )
+    ov_left = compute_overlay_markers(left_rem_adv)
+    assert ov_left is not None and len(ov_left.boxes) == 2
+    assert (ov_left.boxes[1].x1 + ov_left.boxes[1].x2) / 2.0 < 0.62
+
+    # 3c. Neow(左寄せ) vs 通常イベント(右寄せ・ロック行あり)
+    neow_adv = _mk_advice(
+        "EVENT", False, "CHOOSE 0",
+        [AdviceCandidate(rank=1, action_index=0, command="CHOOSE 0", label="Event Option #0: 話す", score=50.0, reason="")],
+        extra_state={"cur_room": "NeowRoom", "event_id": "Neow Event", "event_options": [{"choice_index": 0, "disabled": False}]},
+    )
+    ov_neow = compute_overlay_markers(neow_adv)
+    assert ov_neow is not None and ov_neow.boxes[0].x1 < 0.15
+
+    idol_adv = _mk_advice(
+        "EVENT", False, "CHOOSE 0",
+        [AdviceCandidate(rank=1, action_index=0, command="CHOOSE 0", label="Event Option #0: 取る", score=50.0, reason="")],
+        extra_state={
+            "cur_room": "EventRoom",
+            "event_id": "Golden Idol",
+            "event_options": [{"choice_index": None, "disabled": True}, {"choice_index": 0, "disabled": False}],
+        },
+    )
+    ov_idol = compute_overlay_markers(idol_adv)
+    assert ov_idol is not None and ov_idol.boxes[0].x1 > 0.40
+
+    # 4. 戦闘ウェイト(0ms) と 非戦闘ウェイト(1200ms) が独立して機能する
+    assert compute_autoplay_delay_sec(battle_adv, 0, "NONE", macro_delay_ms=1200) == 0.0
+    assert compute_autoplay_delay_sec(card_adv, 0, "COMBAT_REWARD", macro_delay_ms=1200) == 1.2
+    assert compute_autoplay_delay_sec(map_adv, 0, "EVENT", macro_delay_ms=600) == EVENT_EFFECT_MIN_DELAY_SEC
+
+    # 5. /api/autoplay で macro_delay_ms と overlay_enabled を更新できコールバックが発火する
+    toggled: list[bool] = []
+    shared = CommSharedState(
+        has_nn=False,
+        autoplay=False,
+        autoplay_delay_ms=0,
+        macro_delay_ms=1200,
+        overlay_enabled=True,
+        on_overlay_toggle=toggled.append,
+    )
+    router = AdvisorRouter(comm_state=shared)
+    status, _, raw = router.handle_post("/api/autoplay", {"macro_delay_ms": 2000, "overlay_enabled": False})
+    assert status == 200
+    payload = json.loads(raw.decode("utf-8"))
+    assert payload["meta"]["macro_delay_ms"] == 2000
+    assert payload["meta"]["overlay_enabled"] is False
+    assert toggled == [False]
+
 
 
 

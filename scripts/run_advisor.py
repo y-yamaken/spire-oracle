@@ -28,6 +28,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from spire_ai.bridge.comm_advisor import CommAdvisor
+from spire_ai.bridge.game_overlay import GameOverlay, compute_overlay_markers
 from spire_ai.bridge.sim_session import LiveSimSession
 from spire_ai.bridge.trace_logger import CommTraceLogger
 from spire_ai.bridge.web_server import (
@@ -115,10 +116,15 @@ def run_comm_mode(args: argparse.Namespace) -> None:
         logger.info("checkpoint=%s (loaded=%s)", ckpt, evaluator is not None)
 
         advisor = CommAdvisor(evaluator=evaluator, target_heart=args.heart)
+        overlay = GameOverlay(enabled=(not args.no_overlay))
+        overlay.start()
         shared = CommSharedState(
             has_nn=(evaluator is not None),
             autoplay=args.autoplay,
             autoplay_delay_ms=args.autoplay_delay,
+            macro_delay_ms=args.macro_delay,
+            overlay_enabled=(not args.no_overlay),
+            on_overlay_toggle=overlay.set_enabled,
         )
 
         server = create_advisor_server(host=args.host, port=args.port, comm_state=shared)
@@ -240,14 +246,24 @@ def run_comm_mode(args: argparse.Namespace) -> None:
                     advice=advice,
                     user_delay_ms=shared.autoplay_delay_ms,
                     prev_raw_screen=prev_raw_screen,
+                    macro_delay_ms=shared.macro_delay_ms,
+                )
+                overlay.update(
+                    compute_overlay_markers(
+                        advice=advice,
+                        command=advice.best_command,
+                        is_autoplay=True,
+                        delay_sec=delay_sec,
+                    )
                 )
                 if delay_sec > 0.0:
                     logger.info(
-                        "自動プレイ待機 %.2fs (screen=%s, prev=%s, user=%dms)",
+                        "自動プレイ待機 %.2fs (screen=%s, prev=%s, battle=%dms, macro=%dms)",
                         delay_sec,
                         cur_raw_screen,
                         prev_raw_screen,
                         shared.autoplay_delay_ms,
+                        shared.macro_delay_ms,
                     )
                 if shared.wait_for_autoplay_send(expected_ver, delay_sec, stop_event=stop_event):
                     sent_cmd = advice.best_command
@@ -257,6 +273,17 @@ def run_comm_mode(args: argparse.Namespace) -> None:
                     logger.info("自動プレイ送信コマンド: %s", sent_cmd)
                 else:
                     logger.info("自動プレイ待機中に中断されました (screen=%s)", cur_raw_screen)
+            elif advice.in_game and advice.best_command:
+                overlay.update(
+                    compute_overlay_markers(
+                        advice=advice,
+                        command=advice.best_command,
+                        is_autoplay=False,
+                        delay_sec=0.0,
+                    )
+                )
+            else:
+                overlay.clear()
 
             if advice.in_game:
                 prev_raw_screen = cur_raw_screen
@@ -276,6 +303,10 @@ def run_comm_mode(args: argparse.Namespace) -> None:
     finally:
         logger.info("CommunicationMod Bridge 終了")
         trace_logger.close()
+        try:
+            overlay.stop()
+        except Exception:
+            pass
         try:
             stop_event.set()
             server.shutdown()
@@ -300,7 +331,18 @@ def main() -> None:
         "--autoplay-delay",
         type=int,
         default=0,
-        help="[comm] 自動プレイ時の操作間ウェイト（ミリ秒、例: 800）。イベント遷移時は最低 1500ms 待機",
+        help="[comm] 自動プレイ時の戦闘中操作間ウェイト（ミリ秒、例: 400）",
+    )
+    parser.add_argument(
+        "--macro-delay",
+        type=int,
+        default=1200,
+        help="[comm] 自動プレイ時の非戦闘（報酬・マップ・イベント・ショップ等）ウェイト（ミリ秒、既定: 1200）",
+    )
+    parser.add_argument(
+        "--no-overlay",
+        action="store_true",
+        help="[comm] ゲーム画面上の選択印オーバーレイを初期状態で無効化",
     )
     parser.add_argument("--trace-dir", type=str, default="logs/traces", help="[comm] 実機トレース JSONL の保存ディレクトリ")
     parser.add_argument("--no-trace", action="store_true", help="[comm] 実機トレース JSONL 出力を無効化")

@@ -365,6 +365,14 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         "room_phase": room_phase,
         "is_combat_card_reward": is_combat_card_reward,
         "event_id": str(screen_state_obj.get("event_id", "")) if screen_type == "EVENT" else "",
+        "event_options": [
+            {
+                "choice_index": opt.get("choice_index"),
+                "disabled": bool(opt.get("disabled", False)),
+            }
+            for opt in (screen_state_obj.get("options") or [])
+            if isinstance(opt, dict)
+        ] if screen_type == "EVENT" else [],
         "act": int(gs.get("act", 1)),
         "floor_num": int(gs.get("floor", 0)),
         "ascension": int(gs.get("ascension_level", 0)),
