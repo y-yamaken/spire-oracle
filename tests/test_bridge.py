@@ -694,6 +694,14 @@ def test_live_sim_and_comm_web_router_endpoints() -> None:
     comm_state.update_advice(advisor.advise(SAMPLE_COMM_REWARD))
     comm_router = AdvisorRouter(comm_state=comm_state)
 
+    # 既存タブからの /api/state ポーリング検知（新規タブ抑止用）
+    assert comm_state.has_client_seen() is False
+    assert comm_state.wait_for_client(timeout=0.01) is False
+    st_code, _, _ = comm_router.handle_get("/api/state")
+    assert st_code == 200
+    assert comm_state.has_client_seen() is True
+    assert comm_state.wait_for_client(timeout=0.01) is True
+
     status, _, auto_raw = comm_router.handle_post("/api/autoplay", {"enabled": True})
     assert status == 200
     assert json.loads(auto_raw.decode("utf-8"))["meta"]["autoplay"] is True

@@ -30,8 +30,18 @@ class CommSharedState:
         self.history: list[dict[str, Any]] = []
         self._pending_command: str | None = None
         self._cmd_event = threading.Event()
+        self._client_seen = threading.Event()
         self._state_version: int = 0
         self._sent_state_version: int = -1
+
+    def mark_client_seen(self) -> None:
+        self._client_seen.set()
+
+    def has_client_seen(self) -> bool:
+        return self._client_seen.is_set()
+
+    def wait_for_client(self, timeout: float = 2.2) -> bool:
+        return self._client_seen.wait(timeout=timeout)
 
     def update_advice(self, advice: OracleAdvice) -> None:
         with self._lock:
@@ -152,8 +162,12 @@ class AdvisorRouter:
 
     def handle_get(self, path: str) -> tuple[int, str, bytes]:
         if path in ("/", "/index.html"):
+            if self.comm_state is not None:
+                self.comm_state.mark_client_seen()
             return 200, "text/html; charset=utf-8", self.html_bytes
         if path == "/api/state":
+            if self.comm_state is not None:
+                self.comm_state.mark_client_seen()
             payload = (
                 self.sim_session.get_current_payload()
                 if self.sim_session is not None

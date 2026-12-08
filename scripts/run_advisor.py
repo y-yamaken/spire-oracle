@@ -120,7 +120,15 @@ def run_comm_mode(args: argparse.Namespace) -> None:
         url = f"http://{args.host}:{args.port}"
         logger.info("参謀 Web UI 起動完了: %s", url)
         if not args.no_browser:
-            threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+            def _open_browser_if_needed() -> None:
+                # 既存の Chrome タブが開いたままなら 1〜2 秒以内に /api/state へ自動再接続してくるため新規タブを抑止
+                if shared.wait_for_client(timeout=2.2):
+                    logger.info("既存の参謀 UI タブからの再接続を検知したため、新規タブの自動オープンをスキップしました")
+                    return
+                webbrowser.open(url)
+                logger.info("既存タブ未検知のため参謀 UI をブラウザで開きました: %s", url)
+
+            threading.Thread(target=_open_browser_if_needed, daemon=True).start()
 
         stdout_lock = threading.Lock()
 

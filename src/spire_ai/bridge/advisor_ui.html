@@ -206,6 +206,7 @@ let currentMode = "LIVE_SIM";
 let simAutoTimer = null;
 let busy = false;
 let commAutoplay = false;
+let hasLoadedOnce = false;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
@@ -216,6 +217,7 @@ async function fetchState() {
   try {
     const res = await fetch("/api/state");
     const data = await res.json();
+    hasLoadedOnce = true;
     render(data);
   } catch (e) {
     console.error(e);
@@ -432,9 +434,9 @@ function render(data) {
 }
 
 fetchState();
-// STEAM_COMM モード時は 600ms ごとに最新ゲーム状態をポーリング更新
+// STEAM_COMM モード時（および初回接続完了前）は 600ms ごとに最新ゲーム状態をポーリング更新
 setInterval(() => {
-  if (currentMode === "STEAM_COMM") {
+  if (currentMode === "STEAM_COMM" || !hasLoadedOnce) {
     fetchState();
   }
 }, 600);
