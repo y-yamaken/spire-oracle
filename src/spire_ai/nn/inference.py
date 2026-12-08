@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import queue
+import threading
+import time
 from typing import Any
 
 import numpy as np
 import torch
 
-from spire_ai.nn.encoder import StateEncoder
+from spire_ai.nn.encoder import EncodedState, StateEncoder
 from spire_ai.nn.model import OracleModelConfig, SpireOracleNet
 
 
@@ -82,6 +85,158 @@ class OracleEvaluator:
     def evaluate_state(self, state: dict[str, Any]) -> OraclePrediction:
         """単一状態の価値を予測する。"""
         return self.evaluate_states([state])[0]
+
+
+class BatchedOracleEvaluator:
+    """マルチスレッド自己対戦・アリーナ用の自動バッチ化 GPU 推論サーバー。
+
+    複数ワーカースレッドからの evaluate_states() リクエストを数ミリ秒単位で自動集約し、
+    単一の専用 GPU スレッドが bfloat16 で一括推論することで CPU スレッド競合を解消し
+    RTX 5090 等の GPU スループットを効率よく引き出す。
+    """
+
+    def __init__(
+        self,
+        model: SpireOracleNet,
+        device: str = "cuda",
+        max_batch_size: int = 256,
+        max_wait_ms: float = 2.5,
+    ) -> None:
+        self.device = torch.device(device)
+        self.model = model.to(self.device)
+        self.model.eval()
+        self.max_batch_size = max(1, int(max_batch_size))
+        self.max_wait_sec = max(0.0002, float(max_wait_ms) / 1000.0)
+        self.use_amp = self.device.type == "cuda"
+
+        self._queue: queue.Queue[
+            tuple[list[EncodedState], threading.Event, list[list[OraclePrediction]]] | None
+        ] = queue.Queue()
+        self._closed = False
+        self.total_batches = 0
+        self.total_states = 0
+        self._thread = threading.Thread(
+            target=self._worker_loop,
+            name="SpireGpuEvalServer",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        checkpoint_path: str | Path,
+        device: str = "cuda",
+        max_batch_size: int = 256,
+        max_wait_ms: float = 2.5,
+    ) -> BatchedOracleEvaluator:
+        ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
+        cfg_dict = ckpt.get("model_config", {})
+        cfg = OracleModelConfig(**cfg_dict)
+        model = SpireOracleNet(cfg)
+        model.load_state_dict(ckpt["model_state_dict"])
+        return cls(
+            model=model,
+            device=device,
+            max_batch_size=max_batch_size,
+            max_wait_ms=max_wait_ms,
+        )
+
+    def evaluate_states(self, states: list[dict[str, Any]]) -> list[OraclePrediction]:
+        if not states:
+            return []
+        if self._closed:
+            raise RuntimeError("BatchedOracleEvaluator はすでにクローズされています。")
+        # エンコード自体は各ワーカースレッド上で並列実行（NumPy 軽量処理）
+        encoder = StateEncoder()
+        encoded = [encoder.encode(s) for s in states]
+        done = threading.Event()
+        result_box: list[list[OraclePrediction]] = []
+        self._queue.put((encoded, done, result_box))
+        done.wait()
+        return result_box[0]
+
+    def evaluate_state(self, state: dict[str, Any]) -> OraclePrediction:
+        return self.evaluate_states([state])[0]
+
+    def stats_str(self) -> str:
+        avg = self.total_states / max(1, self.total_batches)
+        return f"GPU推論 {self.total_states:,}状態 / {self.total_batches:,}バッチ (平均 {avg:.1f}/batch)"
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._queue.put(None)
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> BatchedOracleEvaluator:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    @torch.inference_mode()
+    def _worker_loop(self) -> None:
+        while True:
+            first = self._queue.get()
+            if first is None:
+                break
+
+            reqs = [first]
+            total_n = len(first[0])
+            deadline = time.perf_counter() + self.max_wait_sec
+
+            while total_n < self.max_batch_size:
+                remain = deadline - time.perf_counter()
+                if remain <= 0.0:
+                    break
+                try:
+                    nxt = self._queue.get(timeout=remain)
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    # 終了要求を受けたら手元のバッチを処理してから抜ける
+                    self._queue.put(None)
+                    break
+                reqs.append(nxt)
+                total_n += len(nxt[0])
+
+            flat_encoded: list[EncodedState] = []
+            counts: list[int] = []
+            for enc_list, _, _ in reqs:
+                flat_encoded.extend(enc_list)
+                counts.append(len(enc_list))
+
+            batch_np = StateEncoder.collate(flat_encoded)
+            batch_t = {
+                k: torch.from_numpy(v).to(self.device, non_blocking=True)
+                for k, v in batch_np.items()
+            }
+            with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=torch.bfloat16):
+                out = self.model(**batch_t)
+
+            win_probs = out["win_prob"].float().detach().cpu().numpy()
+            floors = out["floor_progress"].float().detach().cpu().numpy() * 56.0
+            battle_hps = out["battle_hp_ratio"].float().detach().cpu().numpy()
+
+            self.total_batches += 1
+            self.total_states += total_n
+
+            offset = 0
+            for (_, done, result_box), cnt in zip(reqs, counts):
+                preds = [
+                    OraclePrediction(
+                        win_prob=float(win_probs[offset + i]),
+                        expected_floor=float(floors[offset + i]),
+                        battle_hp_ratio=float(battle_hps[offset + i]),
+                    )
+                    for i in range(cnt)
+                ]
+                offset += cnt
+                result_box.append(preds)
+                done.set()
 
 
 def save_checkpoint(

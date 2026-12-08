@@ -87,6 +87,8 @@ class CommAdvisor:
         self.use_cpp_search = use_cpp_search
         self.search_det = search_det
         self.search_lookahead = search_lookahead
+        self.nn_battle_bonus: float = 25.0
+        self.nn_battle_top_k: int = 5
         self._skipped_card_reward_floor: int | None = None
         self._skipped_card_reward_ordinals: set[tuple[int, int]] = set()
         self._last_opened_card_reward: tuple[int, int] | None = None
@@ -660,7 +662,7 @@ class CommAdvisor:
             logger.info("C++ 戦闘探索スキップ（簡易評価へフォールバック）: %s", exc)
             return None
 
-        mapped: list[AdviceCandidate] = []
+        matched: list[tuple[Any, CommAction]] = []
         seen_cmds: set[str] = set()
 
         for c in res.candidates:
@@ -686,12 +688,61 @@ class CommAdvisor:
             if cmd is None or cmd not in cmd_to_action or cmd in seen_cmds:
                 continue
             seen_cmds.add(cmd)
-            act = cmd_to_action[cmd]
+            matched.append((c, cmd_to_action[cmd]))
+            if len(matched) >= 8:
+                break
 
+        if not matched:
+            return None
+
+        # 上位 K 候補（1位とスコア差 120 以内の接戦手）を SpireOracleNet でバッチ再評価（Neural Reranking）
+        nn_preds: dict[int, OraclePrediction] = {}
+        if self.evaluator is not None and self.nn_battle_bonus > 0.0 and len(matched) >= 2:
+            top_score = float(matched[0][0].mean_score)
+            rerank_items: list[tuple[int, int]] = []  # (matched_idx, bits)
+            for idx_m, (c, _) in enumerate(matched[: self.nn_battle_top_k]):
+                if top_score - float(c.mean_score) <= 120.0:
+                    rerank_items.append((idx_m, int(c.bits)))
+            if len(rerank_items) >= 2 and hasattr(spire_core, "simulate_battle_snapshot_afterstates"):
+                try:
+                    raw_afters = spire_core.simulate_battle_snapshot_afterstates(
+                        snapshot=snapshot,
+                        action_bits_list=[bits for _, bits in rerank_items],
+                    )
+                    after_states: list[dict[str, Any]] = []
+                    for aft in raw_afters:
+                        sim_s = dict(state)
+                        sim_s["cur_hp"] = int(aft["cur_hp"])
+                        sim_s["max_hp"] = max(1, int(aft["max_hp"]))
+                        sim_s["in_battle"] = (aft["outcome"] == "UNDECIDED")
+                        sim_s["battle"] = dict(aft["battle"])
+                        after_states.append(sim_s)
+                    preds = self.evaluator.evaluate_states(after_states)
+                    for (idx_m, _), p in zip(rerank_items, preds):
+                        nn_preds[idx_m] = p
+                except Exception as exc:
+                    logger.debug("実機戦闘 NN 再ランキングをスキップ: %s", exc)
+
+        ranked_rows: list[tuple[float, Any, CommAction, OraclePrediction | None]] = []
+        for idx_m, (c, act) in enumerate(matched):
+            p = nn_preds.get(idx_m)
+            nn_val = 0.0
+            if p is not None:
+                nn_val = (p.battle_hp_ratio * 0.6 + p.win_prob * 0.4) * self.nn_battle_bonus
+            ranked_rows.append((float(c.mean_score) + nn_val, c, act, p))
+        ranked_rows.sort(key=lambda row: row[0], reverse=True)
+
+        mapped: list[AdviceCandidate] = []
+        for total_sc, c, act, p in ranked_rows:
+            nn_note = (
+                f" | NN終了HP {p.battle_hp_ratio * 100:.0f}% / 勝率 {p.win_prob * 100:.1f}%"
+                if p is not None
+                else ""
+            )
             reason = (
                 f"[C++先読み {res.nodes_expanded:,}ノード] "
                 f"期待残HP {c.expected_hp:.1f} / 期待被ダメ {c.expected_damage:.1f} / "
-                f"勝率 {c.win_rate * 100:.0f}% / リーサル {c.lethal_rate * 100:.0f}%"
+                f"勝率 {c.win_rate * 100:.0f}% / リーサル {c.lethal_rate * 100:.0f}%{nn_note}"
             )
             mapped.append(
                 AdviceCandidate(
@@ -699,15 +750,13 @@ class CommAdvisor:
                     action_index=act.index,
                     command=act.command,
                     label=act.label,
-                    score=round(float(c.mean_score), 2),
+                    score=round(total_sc, 2),
                     reason=reason,
                     expected_hp=round(float(c.expected_hp), 2),
                     win_rate=round(float(c.win_rate), 3),
                     pv=[str(s) for s in c.sample_pv],
                 )
             )
-            if len(mapped) >= 8:
-                break
 
         if mapped:
             self._capture_planned_combat_pick(state, comm_msg, mapped[0])

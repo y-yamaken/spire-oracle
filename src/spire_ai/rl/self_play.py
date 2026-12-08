@@ -30,12 +30,14 @@ class SelfPlayConfig:
     ascension_schedule: tuple[int, ...] = (0, 0, 5, 10, 15, 20)
     heart_on_a20: bool = True
     nn_macro_weight: float = 0.65
+    nn_battle_bonus: float = 25.0    # 戦闘 Top-K 接戦時の NN 再ランキング係数
+    nn_battle_top_k: int = 4         # 戦闘 NN 再評価の最大候補数
     macro_temperature: float = 8.0   # Top-K ボルツマン探索温度（0 で貪欲）
     macro_top_k: int = 3             # 探索対象とする上位候補数
     det: int = 3                     # 収集時の戦闘決定化ワールド数
     boss_det: int = 5
     lookahead: int = 1
-    intra_beam: int = 12
+    intra_beam: int = 16
     inter_beam: int = 3
 
 
@@ -171,12 +173,37 @@ def _play_one_self_play_run(
                 rng_seed=(seed * 1000003 + step_counter * 9176 + 17) & 0xFFFFFFFFFFFFFFFF,
             )
             action_idx = search_out.best_action_index
+            # 接戦の上位候補がある戦闘場面では学習済み NN で Neural Reranking を行う
+            if (
+                evaluator is not None
+                and cfg.nn_battle_bonus > 0.0
+                and len(search_out.candidates) >= 2
+            ):
+                top_sc = search_out.candidates[0].mean_score
+                close_cands = [
+                    c for c in search_out.candidates[: cfg.nn_battle_top_k]
+                    if (top_sc - c.mean_score) <= 80.0
+                ]
+                if len(close_cands) >= 2:
+                    after_states = []
+                    for c in close_cands:
+                        sim = env.clone()
+                        sim.step(c.action_index)
+                        after_states.append(sim.get_state())
+                    preds = evaluator.evaluate_states(after_states)
+                    best_total = -1e18
+                    for c, p in zip(close_cands, preds):
+                        total = c.mean_score + (p.battle_hp_ratio * 0.6 + p.win_prob * 0.4) * cfg.nn_battle_bonus
+                        if total > best_total:
+                            best_total = total
+                            action_idx = c.action_index
         else:
             state = env.get_state()
             if state["screen_state"] in (
                 "MAP_SCREEN",
                 "REWARDS",
                 "BOSS_RELIC_REWARDS",
+                "CARD_SELECT",
                 "REST_ROOM",
                 "SHOP_ROOM",
                 "EVENT_SCREEN",

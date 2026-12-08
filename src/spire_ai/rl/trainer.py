@@ -46,7 +46,7 @@ class TrainConfig:
     """学習ハイパーパラメータと安全制御設定。"""
 
     epochs: int = 18
-    batch_size: int = 128
+    batch_size: int = 512
     lr: float = 5e-4
     weight_decay: float = 1e-2
     dropout: float = 0.20
@@ -132,6 +132,45 @@ def _eval_loader(
     }
 
 
+@torch.inference_mode()
+def _eval_gpu_tensors(
+    model: SpireOracleNet,
+    tensors: dict[str, torch.Tensor],
+    batch_size: int,
+    use_amp: bool,
+) -> dict[str, float]:
+    model.eval()
+    n_total = int(tensors["target_win"].size(0))
+    loss_sum = 0.0
+    win_correct = 0
+    floor_err = 0.0
+    battle_err = 0.0
+    battle_n = 0.0
+
+    for start in range(0, n_total, batch_size):
+        end = min(n_total, start + batch_size)
+        batch = {k: v[start:end] for k, v in tensors.items()}
+        inputs = {k: batch[k] for k in INPUT_KEYS}
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
+            out = model(**inputs)
+            loss = _compute_losses(out, batch, label_smoothing=0.0)
+
+        bsz = end - start
+        loss_sum += float(loss.item()) * bsz
+        win_correct += int(((out["win_prob"] >= 0.5).float() == batch["target_win"]).sum().item())
+        floor_err += float((out["floor_progress"] - batch["target_floor"]).abs().sum().item()) * 56.0
+        bmask = batch["battle_mask"]
+        battle_err += float(((out["battle_hp_ratio"] - batch["target_battle_hp"]).abs() * bmask).sum().item())
+        battle_n += float(bmask.sum().item())
+
+    return {
+        "val_loss": loss_sum / max(1, n_total),
+        "val_win_acc": win_correct / max(1, n_total),
+        "val_floor_mae": floor_err / max(1, n_total),
+        "val_battle_hp_mae": battle_err / max(1.0, battle_n),
+    }
+
+
 def train_from_buffer(
     arrays: dict[str, np.ndarray],
     out_checkpoint: str | Path,
@@ -160,10 +199,17 @@ def train_from_buffer(
     train_idx = np.nonzero(~val_mask)[0]
     val_idx = np.nonzero(val_mask)[0]
 
-    train_ds = _TensorDictDataset(arrays, train_idx)
-    val_ds = _TensorDictDataset(arrays, val_idx)
-    train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, drop_last=False)
-    val_loader = DataLoader(val_ds, batch_size=256, shuffle=False)
+    # 学習・検証テンソルを丸ごとデバイス（VRAM）に常駐させ、毎ステップの CPU->GPU 転送オーバーヘッドを排除
+    train_tensors = {
+        k: torch.from_numpy(np.ascontiguousarray(arrays[k][train_idx])).to(device, non_blocking=True)
+        for k in INPUT_KEYS + TARGET_KEYS
+    }
+    val_tensors = {
+        k: torch.from_numpy(np.ascontiguousarray(arrays[k][val_idx])).to(device, non_blocking=True)
+        for k in INPUT_KEYS + TARGET_KEYS
+    }
+    n_train = len(train_idx)
+    n_val = len(val_idx)
 
     model_cfg = OracleModelConfig(dropout=cfg.dropout)
     model = SpireOracleNet(model_cfg).to(device)
@@ -188,11 +234,12 @@ def train_from_buffer(
     for epoch in range(1, cfg.epochs + 1):
         model.train()
         train_loss_sum = 0.0
-        train_n = 0
+        perm = torch.randperm(n_train, device=device)
 
-        for batch in train_loader:
+        for start in range(0, n_train, cfg.batch_size):
             guard.begin_step()
-            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            idx_slice = perm[start : start + cfg.batch_size]
+            batch = {k: v.index_select(0, idx_slice) for k, v in train_tensors.items()}
             inputs = {k: batch[k] for k in INPUT_KEYS}
 
             optimizer.zero_grad(set_to_none=True)
@@ -205,13 +252,12 @@ def train_from_buffer(
             optimizer.step()
             guard.end_step(sync_cuda=True)
 
-            bsz = batch["target_win"].size(0)
+            bsz = int(idx_slice.size(0))
             train_loss_sum += float(loss.detach().item()) * bsz
-            train_n += bsz
 
         scheduler.step()
-        val_metrics = _eval_loader(model, val_loader, device)
-        train_loss = train_loss_sum / max(1, train_n)
+        val_metrics = _eval_gpu_tensors(model, val_tensors, batch_size=max(512, cfg.batch_size), use_amp=use_amp)
+        train_loss = train_loss_sum / max(1, n_train)
 
         mark = ""
         if val_metrics["val_loss"] < best_val_loss - 1e-4:
@@ -220,8 +266,8 @@ def train_from_buffer(
                 **val_metrics,
                 "train_loss": train_loss,
                 "best_epoch": epoch,
-                "train_samples": len(train_ds),
-                "val_samples": len(val_ds),
+                "train_samples": n_train,
+                "val_samples": n_val,
             }
             save_checkpoint(out_checkpoint, model, metrics=best_metrics, epoch=epoch)
             stale_epochs = 0

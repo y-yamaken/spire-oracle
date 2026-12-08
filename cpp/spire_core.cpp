@@ -739,16 +739,88 @@ private:
     }
 };
 
-// Python 辞書（CommunicationMod 戦闘スナップショット）から BattleContext を復元して C++ 先読み探索を実行する
-static CombatSearchResult searchBattleSnapshotPy(
-    const py::dict &snapDict,
-    int determinizations = 8,
-    int lookahead_turns = 1,
-    int intra_turn_beam = 24,
-    int inter_turn_beam = 4,
-    int max_actions_per_turn = 14,
-    std::uint64_t rng_seed = 42
+// BattleContext を StateEncoder 互換の Python battle 辞書へ変換する共通ヘルパー
+static py::dict encodeBattleDictPy(
+    const BattleContext &bc,
+    bool isElite,
+    bool isBoss,
+    bool isHeart
 ) {
+    py::dict b;
+    b["turn"] = bc.turn;
+    b["encounter_id"] = static_cast<int>(bc.encounter);
+    b["is_elite"] = isElite;
+    b["is_boss"] = isBoss;
+    b["is_heart"] = isHeart;
+    b["energy"] = bc.player.energy;
+    b["energy_per_turn"] = static_cast<int>(bc.player.energyPerTurn);
+    b["block"] = bc.player.block;
+    b["strength"] = bc.player.strength;
+    b["dexterity"] = bc.player.dexterity;
+    b["artifact"] = bc.player.artifact;
+    b["vulnerable"] = bc.player.getStatus<PlayerStatus::VULNERABLE>();
+    b["weak"] = bc.player.getStatus<PlayerStatus::WEAK>();
+    b["frail"] = bc.player.getStatus<PlayerStatus::FRAIL>();
+    b["cards_played_this_turn"] = static_cast<int>(bc.player.cardsPlayedThisTurn);
+
+    auto encodeCardInst = [](const CardInstance &c) {
+        py::dict cd;
+        cd["id"] = static_cast<int>(c.id);
+        cd["name"] = c.getName();
+        cd["upgraded"] = c.isUpgraded();
+        cd["cost"] = c.cost;
+        cd["cost_for_turn"] = c.costForTurn;
+        cd["free_to_play_once"] = c.freeToPlayOnce;
+        return cd;
+    };
+
+    py::list handList;
+    for (int i = 0; i < bc.cards.cardsInHand; ++i) {
+        handList.append(encodeCardInst(bc.cards.hand[i]));
+    }
+    b["hand"] = handList;
+    b["draw_pile_size"] = static_cast<int>(bc.cards.drawPile.size());
+    b["discard_pile_size"] = static_cast<int>(bc.cards.discardPile.size());
+    b["exhaust_pile_size"] = static_cast<int>(bc.cards.exhaustPile.size());
+
+    py::list monsterList;
+    int totalIncomingDamage = 0;
+    for (int i = 0; i < bc.monsters.monsterCount; ++i) {
+        const auto &m = bc.monsters.arr[i];
+        py::dict md;
+        md["idx"] = i;
+        md["id"] = static_cast<int>(m.id);
+        md["name"] = m.getName();
+        md["cur_hp"] = m.curHp;
+        md["max_hp"] = m.maxHp;
+        md["block"] = m.block;
+        md["alive"] = m.isAlive();
+        md["targetable"] = m.isTargetable();
+        md["strength"] = m.strength;
+        md["vulnerable"] = m.vulnerable;
+        md["weak"] = m.weak;
+        md["artifact"] = static_cast<int>(m.artifact);
+        md["is_attacking"] = m.isAttacking();
+
+        int intentDmg = 0;
+        int intentHits = 0;
+        if (!m.isDeadOrEscaped() && !m.isHalfDead() && m.isAttacking()) {
+            const auto dmgInfo = m.getMoveBaseDamage(bc);
+            intentDmg = m.calculateDamageToPlayer(bc, dmgInfo.damage);
+            intentHits = dmgInfo.attackCount;
+            totalIncomingDamage += intentDmg * intentHits;
+        }
+        md["intent_damage"] = intentDmg;
+        md["intent_hits"] = intentHits;
+        monsterList.append(md);
+    }
+    b["monsters"] = monsterList;
+    b["total_incoming_damage"] = totalIncomingDamage;
+    return b;
+}
+
+// Python 辞書（CommunicationMod 戦闘スナップショット）を C++ BattleSnapshotInput へ変換する
+static BattleSnapshotInput parseBattleSnapshotPy(const py::dict &snapDict) {
     auto getInt = [&](const py::dict &d, const char *k, int defVal) -> int {
         return d.contains(k) && !d[k].is_none() ? d[k].cast<int>() : defVal;
     };
@@ -844,6 +916,48 @@ static CombatSearchResult searchBattleSnapshotPy(
             snap.monsters.push_back(std::move(sm));
         }
     }
+    return snap;
+}
+
+// 実機戦闘スナップショットに各候補行動（bits）を 1 手適用した後の battle 状態辞書リストを返す（NN 再ランキング用）
+static py::list simulateBattleSnapshotAfterstatesPy(
+    const py::dict &snapDict,
+    const std::vector<std::uint32_t> &actionBitsList
+) {
+    const BattleSnapshotInput snap = parseBattleSnapshotPy(snapDict);
+    BattleContext rootBc;
+    std::string errMsg;
+    if (!buildBattleContextFromSnapshot(snap, rootBc, errMsg, nullptr)) {
+        throw std::runtime_error("戦闘スナップショット復元失敗: " + errMsg);
+    }
+
+    py::list out;
+    for (const auto bits : actionBitsList) {
+        BattleContext after = rootBc;
+        search::Action(bits).execute(after);
+        py::dict item;
+        item["cur_hp"] = after.player.curHp;
+        item["max_hp"] = after.player.maxHp;
+        item["outcome"] =
+            after.outcome == Outcome::PLAYER_VICTORY ? "VICTORY" :
+            after.outcome == Outcome::PLAYER_LOSS ? "LOSS" : "UNDECIDED";
+        item["battle"] = encodeBattleDictPy(after, snap.is_elite, snap.is_boss, snap.is_heart);
+        out.append(std::move(item));
+    }
+    return out;
+}
+
+// Python 辞書（CommunicationMod 戦闘スナップショット）から BattleContext を復元して C++ 先読み探索を実行する
+static CombatSearchResult searchBattleSnapshotPy(
+    const py::dict &snapDict,
+    int determinizations = 8,
+    int lookahead_turns = 1,
+    int intra_turn_beam = 24,
+    int inter_turn_beam = 4,
+    int max_actions_per_turn = 14,
+    std::uint64_t rng_seed = 42
+) {
+    const BattleSnapshotInput snap = parseBattleSnapshotPy(snapDict);
 
     BattleContext bc;
     std::string errMsg;
@@ -895,6 +1009,11 @@ PYBIND11_MODULE(spire_core, m) {
           py::arg("max_actions_per_turn") = 14,
           py::arg("rng_seed") = 42,
           "実ゲーム（CommunicationMod）戦闘スナップショットから C++ 先読み探索を実行する");
+
+    m.def("simulate_battle_snapshot_afterstates", &spire::simulateBattleSnapshotAfterstatesPy,
+          py::arg("snapshot"),
+          py::arg("action_bits_list"),
+          "実ゲーム戦闘スナップショットに各行動 bits を 1 手適用した後の状態辞書リストを返す（NN再ランキング用）");
 
     m.def("resolve_card_id", [](const std::string &raw) -> int {
         const auto cid = spire::resolveCardId(raw);

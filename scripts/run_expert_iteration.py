@@ -18,8 +18,10 @@ import shutil
 import time
 from typing import Any
 
+import torch
+
 from spire_ai.neural_agent import OracleHybridAgent, OracleHybridConfig
-from spire_ai.nn.inference import OracleEvaluator
+from spire_ai.nn.inference import BatchedOracleEvaluator, OracleEvaluator
 from spire_ai.rl.dashboard import export_training_dashboard
 from spire_ai.rl.replay_buffer import ReplayBuffer
 from spire_ai.rl.self_play import SelfPlayConfig, run_self_play_batch
@@ -40,6 +42,14 @@ def curriculum_schedule(iteration: int, mode: str) -> tuple[int, ...]:
     return (10, 15, 20, 20, 20, 20)
 
 
+def _open_evaluator(checkpoint_path: Path, eval_device: str) -> OracleEvaluator | BatchedOracleEvaluator:
+    """自己対戦・アリーナ用の評価器を生成する（CUDA 利用時は自動バッチ化 GPU 推論サーバー）。"""
+    use_cuda = (eval_device == "cuda") or (eval_device == "auto" and torch.cuda.is_available())
+    if use_cuda:
+        return BatchedOracleEvaluator.from_checkpoint(checkpoint_path, device="cuda")
+    return OracleEvaluator.from_checkpoint(checkpoint_path, device="cpu")
+
+
 def evaluate_arena(
     checkpoint_path: Path,
     a0_seeds: list[int],
@@ -48,9 +58,11 @@ def evaluate_arena(
     nn_weight: float,
     det: int,
     lookahead: int,
+    eval_device: str = "auto",
+    nn_battle_bonus: float = 25.0,
 ) -> dict[str, Any]:
     """固定検証シード群（A0 + A20H）で候補モデルの実力を計測する。"""
-    evaluator = OracleEvaluator.from_checkpoint(checkpoint_path, device="cpu")
+    evaluator = _open_evaluator(checkpoint_path, eval_device)
     t0 = time.perf_counter()
 
     def _run_one(seed: int, asc: int, heart: bool) -> tuple[int, str, int, int]:
@@ -61,9 +73,10 @@ def evaluate_arena(
             boss_lookahead_turns=max(lookahead, 2),
             target_heart=heart,
             nn_macro_weight=nn_weight,
+            nn_battle_bonus=nn_battle_bonus,
             record_trace=False,
         )
-        summary = OracleHybridAgent(evaluator=evaluator, config=cfg).play_run(
+        summary = OracleHybridAgent(evaluator=evaluator, config=cfg).play_run(  # type: ignore[arg-type]
             seed=seed,
             ascension=asc,
         )
@@ -73,14 +86,18 @@ def evaluate_arena(
     a0_res: list[tuple[str, int, int]] = []
     a20_res: list[tuple[str, int, int]] = []
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_run_one, s, asc, h) for s, asc, h in tasks]
-        for fut in as_completed(futs):
-            asc, outcome, fl, act = fut.result()
-            if asc == 0:
-                a0_res.append((outcome, fl, act))
-            else:
-                a20_res.append((outcome, fl, act))
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_run_one, s, asc, h) for s, asc, h in tasks]
+            for fut in as_completed(futs):
+                asc, outcome, fl, act = fut.result()
+                if asc == 0:
+                    a0_res.append((outcome, fl, act))
+                else:
+                    a20_res.append((outcome, fl, act))
+    finally:
+        if isinstance(evaluator, BatchedOracleEvaluator):
+            evaluator.close()
 
     a0_wins = sum(1 for o, _, _ in a0_res if o == "VICTORY")
     a0_wr = a0_wins / max(1, len(a0_res))
@@ -122,22 +139,29 @@ def main() -> None:
     parser.add_argument("--arena-runs", type=int, default=8, help="アリーナ検証ラン数（A0/A20H 各 N ラン）")
     parser.add_argument("--curriculum", type=str, default="progressive", choices=["progressive", "mixed", "a20h"])
     parser.add_argument("--nn-weight", type=float, default=0.65, help="NN マクロ重み")
+    parser.add_argument("--nn-battle-bonus", type=float, default=25.0, help="戦闘接戦時の NN 再ランキング係数")
     parser.add_argument("--temperature", type=float, default=8.0, help="自己対戦の Top-K 探索温度")
     parser.add_argument("--det", type=int, default=3, help="自己対戦・評価の戦闘決定化ワールド数")
     parser.add_argument("--epochs", type=int, default=16, help="1 世代あたりの最大エポック数")
-    parser.add_argument("--lr", type=float, default=5e-4, help="学習率")
+    parser.add_argument("--batch-size", type=int, default=512, help="学習ミニバッチサイズ")
+    parser.add_argument("--lr", type=float, default=5e-4, help="学習率（Warm Start時は自動で 0.4x に減衰）")
+    parser.add_argument("--eval-device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="自己対戦・アリーナ推論デバイス")
     parser.add_argument("--duty-cycle", type=float, default=0.55, help="GPU 負荷制御デューティ比")
     parser.add_argument("--no-gpu-guard", action="store_true", help="クラウド GPU 用に負荷制限を無効化")
     parser.add_argument("--work-dir", type=str, default="runs/rl", help="リプレイバッファ・履歴保存先")
     parser.add_argument("--best-ckpt", type=str, default="checkpoints/oracle_best.pt", help="最良モデル保存先")
     parser.add_argument("--init-ckpt", type=str, default="checkpoints/oracle_v1.pt", help="初期モデルパス")
     parser.add_argument("--init-npz", type=str, default="runs/datasets/bootstrap_v1.npz", help="初期データ取り込みパス")
+    parser.add_argument("--fresh", action="store_true", help="旧データ・旧モデルを引き継がず最新版探索でゼロから開始")
     parser.add_argument("--resume", action="store_true", help="既存 work-dir の履歴から途中再開")
     args = parser.parse_args()
 
+    # 並列ワーカー環境での PyTorch CPU スレッド競合（スラッシング）を防止
+    torch.set_num_threads(1)
+
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    buffer = ReplayBuffer(work_dir / "buffer", max_generations=10, max_samples=250_000)
+    buffer = ReplayBuffer(work_dir / "buffer", max_generations=12, max_samples=500_000)
     history_path = work_dir / "history.json"
     dashboard_path = work_dir / "dashboard.html"
     best_ckpt = Path(args.best_ckpt)
@@ -157,7 +181,7 @@ def main() -> None:
             start_iter = int(history[-1]["iteration"]) + 1
             best_arena_score = max(float(h["arena"]["score"]) for h in history if h.get("promoted"))
             print(f"=== 再開モード: 世代 {start_iter} から続行 (現在ベスト score={best_arena_score:.2f}) ===")
-    else:
+    elif not args.fresh:
         # 初期データ・初期モデルがあれば取り込む
         if not buffer.list_shards() and Path(args.init_npz).exists():
             buffer.import_external_npz(args.init_npz, iteration=0)
@@ -205,23 +229,31 @@ def main() -> None:
         schedule = curriculum_schedule(it, args.curriculum)
         print(f"\n================ Expert Iteration Gen {it} (curriculum={schedule}) ================")
 
-        # 1. 最新ベストモデルで自己対戦データ生成
-        evaluator = OracleEvaluator.from_checkpoint(best_ckpt, device="cpu") if best_ckpt.exists() else None
+        # 1. 最新ベストモデルで自己対戦データ生成（--fresh の Gen 1 はモデル未作成なので最新版探索＋ヒューリスティックで収集）
+        use_best_for_sp = best_ckpt.exists() and (not args.fresh or it > 1 or bool(history))
+        evaluator = _open_evaluator(best_ckpt, args.eval_device) if use_best_for_sp else None
         sp_cfg = SelfPlayConfig(
             num_runs=args.runs_per_iter,
             start_seed=10_000 + it * 10_000,
             workers=args.workers,
             ascension_schedule=schedule,
-            nn_macro_weight=args.nn_weight,
+            nn_macro_weight=args.nn_weight if evaluator is not None else 0.0,
+            nn_battle_bonus=args.nn_battle_bonus if evaluator is not None else 0.0,
             macro_temperature=args.temperature,
             det=args.det,
             boss_det=max(args.det, 5),
         )
-        samples, win, fl, bhp, bmask, rids, sp_stats = run_self_play_batch(
-            cfg=sp_cfg,
-            evaluator=evaluator,
-            verbose=True,
-        )
+        try:
+            samples, win, fl, bhp, bmask, rids, sp_stats = run_self_play_batch(
+                cfg=sp_cfg,
+                evaluator=evaluator,  # type: ignore[arg-type]
+                verbose=True,
+            )
+            if isinstance(evaluator, BatchedOracleEvaluator):
+                print(f"  [Self-Play GPU] {evaluator.stats_str()}")
+        finally:
+            if isinstance(evaluator, BatchedOracleEvaluator):
+                evaluator.close()
         buffer.add_generation(it, samples, win, fl, bhp, bmask, rids)
         merged_arrays, buf_info = buffer.load_merged()
         print(
@@ -230,11 +262,14 @@ def main() -> None:
             f"平均 F{sp_stats['avg_floor']:.1f}"
         )
 
-        # 2. 候補モデルの学習（Warm Start + 正則化強化 + Early Stopping + GPU 安全制御）
+        # 2. 候補モデルの学習（Warm Start + VRAM常駐バッチ学習 + Early Stopping + GPU 安全制御）
         cand_ckpt = work_dir / "candidates" / f"oracle_gen_{it:04d}.pt"
+        warm_start = best_ckpt if (best_ckpt.exists() and (not args.fresh or it > 1 or bool(history))) else None
+        effective_lr = args.lr * 0.4 if warm_start is not None else args.lr
         train_cfg = TrainConfig(
             epochs=args.epochs,
-            lr=args.lr,
+            batch_size=args.batch_size,
+            lr=effective_lr,
             duty_cycle=args.duty_cycle,
             use_gpu_guard=(not args.no_gpu_guard),
             seed=42 + it * 101,
@@ -243,7 +278,7 @@ def main() -> None:
             arrays=merged_arrays,
             out_checkpoint=cand_ckpt,
             cfg=train_cfg,
-            warm_start_path=best_ckpt if best_ckpt.exists() else None,
+            warm_start_path=warm_start,
             verbose=True,
         )
 
@@ -256,6 +291,8 @@ def main() -> None:
             nn_weight=args.nn_weight,
             det=args.det,
             lookahead=1,
+            eval_device=args.eval_device,
+            nn_battle_bonus=args.nn_battle_bonus,
         )
         promoted = float(arena["score"]) >= best_arena_score
         if promoted:

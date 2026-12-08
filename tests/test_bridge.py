@@ -1722,6 +1722,54 @@ def test_cpp_search_prefers_killing_attacker_over_horizon_victory_bonus() -> Non
     assert adv.best_command in ("PLAY 3 0", "PLAY 4 0")
 
 
+def test_comm_battle_neural_reranking_with_afterstates() -> None:
+    """実機戦闘スナップショットでも C++ 1手後盤面生成 + SpireOracleNet 再ランキングが動作すること。"""
+    model = SpireOracleNet(OracleModelConfig())
+    evaluator = OracleEvaluator(model=model, device="cpu")
+    advisor = CommAdvisor(evaluator=evaluator, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=1)
+
+    battle_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1, "floor": 4, "ascension_level": 20, "current_hp": 60, "max_hp": 75, "gold": 100,
+            "room_type": "MonsterRoom", "screen_type": "NONE", "keys": {},
+            "deck": [{"id": "Strike_R", "name": "Strike", "upgrades": 0}] * 5,
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [],
+            "combat_state": {
+                "turn": 1,
+                "player": {"current_hp": 60, "max_hp": 75, "energy": 3, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Bash", "name": "強打", "upgrades": 0, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                ],
+                "draw_pile": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                ],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "JawWorm", "name": "ジョーワーム", "current_hp": 42, "max_hp": 44, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "ATTACK",
+                        "move_base_damage": 12, "move_adjusted_damage": 12, "move_hits": 1, "powers": [],
+                    }
+                ],
+            },
+        },
+    }
+    adv = advisor.advise(battle_msg)
+    assert adv.in_battle is True
+    assert len(adv.candidates) >= 2
+    assert "[C++先読み" in adv.candidates[0].reason
+    assert any("NN終了HP" in c.reason for c in adv.candidates[:5])
+
+
+
 
 
 
