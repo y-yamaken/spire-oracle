@@ -458,26 +458,24 @@ inline double evaluateBattleState(
 
     const double hpRatio = static_cast<double>(bc.player.curHp) / maxHp;
 
+    // 共通のプレイヤー HP 評価（勝利時と継続中で単価を揃え、
+    // 短期先読みで「HP を大きく削ってでも 1 ターン早く勝利ボーナスを取る」ホライゾン効果を防ぐ）
+    double hpScore = bc.player.curHp * 12.0 + hpRatio * 80.0;
+    if (bc.player.curHp < 20) {
+        hpScore -= (20 - bc.player.curHp) * 4.0;
+    }
+    hpScore -= std::max(0, root.hp - bc.player.curHp) * 2.0;
+
     if (bc.outcome == Outcome::PLAYER_VICTORY) {
-        // 勝利時は残 HP を最重視しつつ、ポーション・復活リソース温存と短ターン決着を加点
-        double score = 1500.0
-            + bc.player.curHp * 14.0
-            + hpRatio * 120.0
+        // 勝利時は残 HP を最重視しつつ、確定勝利の安心料（HP 約 6〜7 点相当）・ポーション温存・短ターン決着を加点
+        return hpScore
+            + 85.0
             + potionScore
             - bc.turn * 0.4;
-        // 戦闘終了後の Burning Blood 回復を見込んだ微調整は exitBattle 側だが、残HP単調性で十分
-        return score;
     }
 
     // 戦闘継続中
-    double score = 0.0;
-
-    // 1. プレイヤー HP 評価（低 HP 帯は 1 ダメージの重みを上げる）
-    score += bc.player.curHp * 11.0 + hpRatio * 80.0;
-    if (bc.player.curHp < 20) {
-        score -= (20 - bc.player.curHp) * 4.0;
-    }
-    score -= std::max(0, root.hp - bc.player.curHp) * 2.0;
+    double score = hpScore;
 
     // 2. 敵の生存数・残 HP・脅威度ペナルティ
     int aliveMonsters = 0;

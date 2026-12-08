@@ -1655,6 +1655,59 @@ def test_overlay_markers_and_separate_battle_macro_delays() -> None:
     assert toggled == [False]
 
 
+def test_cpp_search_prefers_killing_attacker_over_horizon_victory_bonus() -> None:
+    """勝利ボーナスのホライゾン効果で攻撃敵を放置せず、攻撃してくる敵0(HP22)を確実に撃破すること。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=8, search_lookahead=1)
+    fungi_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1, "floor": 13, "ascension_level": 20, "current_hp": 47, "max_hp": 75, "gold": 150,
+            "room_type": "MonsterRoom", "screen_type": "NONE", "keys": {}, "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "バーニングブラッド"}], "potions": [],
+            "combat_state": {
+                "turn": 3,
+                "player": {"current_hp": 47, "max_hp": 75, "energy": 3, "block": 0, "powers": [{"id": "Vulnerable", "amount": 1}]},
+                "hand": [
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Bash", "name": "強打+", "upgrades": 1, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Hemokinesis", "name": "ヘモキネシス", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Barricade", "name": "バリケード", "upgrades": 0, "cost": 3, "is_playable": True, "has_target": False, "type": "POWER"},
+                ],
+                "draw_pile": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                    {"id": "Shrug It Off", "name": "受け流し", "upgrades": 0, "cost": 1},
+                    {"id": "Anger", "name": "怒り+", "upgrades": 1, "cost": 0},
+                ],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "FungiBeast", "name": "キノコビースト", "current_hp": 22, "max_hp": 28, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "ATTACK",
+                        "move_base_damage": 11, "move_adjusted_damage": 16, "move_hits": 1,
+                        "powers": [{"id": "Spore Cloud", "amount": 2}, {"id": "Strength", "amount": 5}],
+                    },
+                    {
+                        "id": "FungiBeast", "name": "キノコビースト", "current_hp": 28, "max_hp": 28, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "BUFF",
+                        "move_base_damage": -1, "move_adjusted_damage": -1, "move_hits": 1,
+                        "powers": [{"id": "Spore Cloud", "amount": 2}],
+                    },
+                ],
+            },
+        },
+    }
+    adv = advisor.advise(fungi_msg)
+    # 攻撃16の敵0を撃破する手（Bash+->敵0 または Hemokinesis->敵0）を必ず1位に選ぶこと
+    assert adv.best_command in ("PLAY 3 0", "PLAY 4 0")
+
+
+
 
 
 
