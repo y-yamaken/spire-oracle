@@ -33,7 +33,7 @@ using namespace sts;
 struct CombatSearchConfig {
     int determinizations = 8;      // 山札・RNG 再サンプリングのワールド数
     int lookahead_turns = 1;       // 現在ターン終了後、さらに何ターン先まで読むか
-    int intra_turn_beam = 16;      // 1ターン内の各手数ごとのビーム幅
+    int intra_turn_beam = 24;      // 1ターン内の各手数ごとのビーム幅
     int inter_turn_beam = 4;       // ターンを跨いで保持する上位盤面数
     int max_actions_per_turn = 14; // 無限ループ防止のための1ターン最大行動数
     bool is_elite = false;
@@ -85,6 +85,27 @@ inline std::string battleActionKind(const search::Action &a) {
     return "UNKNOWN";
 }
 
+// 同点タイブレーク・展開優先度用のカード使用順序（小さいほど先に出す）
+// sts_lightspeed の Expert::getPlayOrdering では FLEX 等が default(10000) 落ちしているため補完する
+inline int getCardPlayOrdering(CardId id) {
+    switch (id) {
+        case CardId::FLEX:
+            // Limit Break(10) や攻撃カード(25〜55)より必ず先に評価する
+            return 8;
+        case CardId::TERROR:
+        case CardId::BURST:
+        case CardId::AMPLIFY:
+        case CardId::PHANTASMAL_KILLER:
+        case CardId::CRESCENDO:
+        case CardId::ERUPTION:
+        case CardId::TANTRUM:
+        case CardId::INDIGNATION:
+            return 12;
+        default:
+            return search::Expert::getPlayOrdering(id);
+    }
+}
+
 // 戦闘中の全合法手を列挙する（同一カード手札の重複は枝刈り）
 inline std::vector<search::Action> enumerateBattleActions(const BattleContext &bc) {
     std::vector<search::Action> actions;
@@ -125,7 +146,7 @@ inline std::vector<search::Action> enumerateBattleActions(const BattleContext &b
             }
 
             if (isUniqueAction) {
-                playableHandIdxs.push_back({handIdx, search::Expert::getPlayOrdering(c.getId())});
+                playableHandIdxs.push_back({handIdx, getCardPlayOrdering(c.getId())});
             }
         }
 
@@ -241,8 +262,34 @@ inline int calcTotalIncomingDamage(const BattleContext &bc) {
     return total;
 }
 
+// CARD_SELECT（Headbutt / Warcry 等）で選ぶカードの質を軽量に評価するタイブレーク用スコア
+// （同じ今ターン盤面スコアなら基本 Strike/Defend より Rare/Uncommon/強化済みカードを優先的に残す）
+inline double scoreCardQuality(const CardInstance &c) {
+    double q = 0.0;
+    const auto rarity = getCardRarity(c.id);
+    switch (rarity) {
+        case CardRarity::RARE:     q = 3.0; break;
+        case CardRarity::UNCOMMON: q = 2.0; break;
+        case CardRarity::SPECIAL:  q = 1.5; break;
+        case CardRarity::COMMON:   q = 1.2; break;
+        case CardRarity::BASIC:    q = 0.5; break;
+        default:                   q = -2.0; break;
+    }
+    const auto ctype = c.getType();
+    if (ctype == CardType::CURSE || ctype == CardType::STATUS) {
+        q = -3.0;
+    }
+    if (isStarterStrikeOrDefend(c.id)) {
+        q -= 0.4;
+    }
+    if (c.isUpgraded()) {
+        q += 0.6;
+    }
+    return q;
+}
+
 // ターン内重複排除用の軽量盤面ハッシュ
-inline std::uint64_t hashBattleState(const BattleContext &bc) {
+inline std::uint64_t hashBattleState(const BattleContext &bc, bool includeTopDraw = false) {
     auto mix = [](std::uint64_t h, std::uint64_t v) -> std::uint64_t {
         h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         return h;
@@ -258,8 +305,17 @@ inline std::uint64_t hashBattleState(const BattleContext &bc) {
     h = mix(h, static_cast<std::uint64_t>(bc.player.strength + 1000));
     h = mix(h, static_cast<std::uint64_t>(bc.player.dexterity + 1000));
     h = mix(h, bc.player.statusBits0);
+    h = mix(h, static_cast<std::uint64_t>(bc.player.statusBits1));
+    h = mix(h, static_cast<std::uint64_t>(bc.player.getStatus<PlayerStatus::LOSE_STRENGTH>() + 100));
+    h = mix(h, static_cast<std::uint64_t>(bc.player.getStatus<PlayerStatus::DOUBLE_TAP>()));
+    h = mix(h, static_cast<std::uint64_t>(bc.player.getStatus<PlayerStatus::VIGOR>()));
     h = mix(h, static_cast<std::uint64_t>(bc.cards.cardsInHand));
     h = mix(h, static_cast<std::uint64_t>(bc.cards.drawPile.size()));
+    if (includeTopDraw && !bc.cards.drawPile.empty()) {
+        const auto &topDraw = bc.cards.drawPile.back();
+        h = mix(h, (static_cast<std::uint64_t>(topDraw.id) << 8) ^
+                       static_cast<std::uint64_t>(topDraw.getUpgradeCount()));
+    }
     h = mix(h, static_cast<std::uint64_t>(bc.cards.exhaustPile.size()));
     h = mix(h, static_cast<std::uint64_t>(countPotions(bc)));
 
@@ -373,10 +429,13 @@ inline double evaluateBattleState(
         if (m.weak > 0) {
             score += std::min(m.weak, 4) * 4.0;
         }
-        // 敵の筋力上昇・スケーリングバフは大きな脅威（Gremlin Nob の Enrage 誘発や Ritual を抑制）
-        if (m.strength > 0) {
+        // 敵の筋力上昇・スケーリングバフは大きな脅威、逆に Disarm / Malaise 等の永続筋力ダウンは恩恵
+        const int permMonsterStr = m.strength + m.getStatus<MonsterStatus::SHACKLED>();
+        if (permMonsterStr > 0) {
             const double strWeight = m.hasStatus<MonsterStatus::ENRAGE>() ? 9.5 : 5.0;
-            enemyThreat += m.strength * strWeight;
+            enemyThreat += permMonsterStr * strWeight;
+        } else if (permMonsterStr < 0) {
+            score += std::min(-permMonsterStr, 8) * 5.0;
         }
         if (m.hasStatus<MonsterStatus::RITUAL>()) {
             enemyThreat += m.getStatus<MonsterStatus::RITUAL>() * 10.0;
@@ -391,13 +450,81 @@ inline double evaluateBattleState(
     score -= enemyThreat;
     score -= aliveMonsters * 24.0;
 
-    // 3. ターン途中での評価時は未軽減の被ダメージ見込みを減点
+    // 3. ターン途中での評価時は未軽減の被ダメージ見込みを減点し、ターン内一時バフも加点する
     if (midTurn) {
         const int incoming = calcTotalIncomingDamage(bc);
         const int unblocked = std::max(0, incoming - bc.player.block);
         score -= unblocked * 11.5;
         // エナジー残余は少しだけ加点（同点ならまだ動ける盤面を優先）
         score += bc.player.energy * 1.5;
+
+        // ターン途中限定の攻撃/防御バフ（Flex / Double Tap / Vigor 等）は
+        // 手札に恩恵を受ける使用可能カードが残っている間だけ加点し、
+        // 1手目のビーム枝刈りで攻撃カードより先に落ちるのを防ぐ
+        // （ターン終了時 midTurn=false では加点されないため最終評価にはバイアスを与えない）
+        int playableAttacks = 0;
+        int playableSkills = 0;
+        int playablePowers = 0;
+        if (bc.isCardPlayAllowed()) {
+            for (int i = 0; i < bc.cards.cardsInHand; ++i) {
+                const auto &c = bc.cards.hand[i];
+                if (!c.canUseOnAnyTarget(bc)) {
+                    continue;
+                }
+                const auto ctype = c.getType();
+                if (ctype == CardType::ATTACK) {
+                    ++playableAttacks;
+                } else if (ctype == CardType::SKILL) {
+                    ++playableSkills;
+                } else if (ctype == CardType::POWER) {
+                    ++playablePowers;
+                }
+            }
+        }
+        if (playableAttacks > 0) {
+            const int atkFactor = std::min(playableAttacks, 3);
+            const int tempStr = bc.player.getStatus<PlayerStatus::LOSE_STRENGTH>();
+            if (tempStr > 0) {
+                score += tempStr * atkFactor * 1.8;
+            }
+            const int vigor = bc.player.getStatus<PlayerStatus::VIGOR>();
+            if (vigor > 0) {
+                score += vigor * 1.2;
+            }
+            const int dblTap = bc.player.getStatus<PlayerStatus::DOUBLE_TAP>();
+            if (dblTap > 0) {
+                score += std::min(dblTap, playableAttacks) * 10.0;
+            }
+            const int freeAtk = bc.player.getStatus<PlayerStatus::FREE_ATTACK_POWER>();
+            if (freeAtk > 0) {
+                score += std::min(freeAtk, playableAttacks) * 6.0;
+            }
+            if (bc.player.hasStatus<PlayerStatus::PEN_NIB>()) {
+                score += 7.0;
+            }
+        }
+        if (playableSkills > 0) {
+            const int skillFactor = std::min(playableSkills, 3);
+            const int tempDex = bc.player.getStatus<PlayerStatus::LOSE_DEXTERITY>();
+            if (tempDex > 0) {
+                score += tempDex * skillFactor * 1.5;
+            }
+            const int burst = bc.player.getStatus<PlayerStatus::BURST>();
+            if (burst > 0) {
+                score += std::min(burst, playableSkills) * 9.0;
+            }
+        }
+        if (playablePowers > 0) {
+            const int amp = bc.player.getStatus<PlayerStatus::AMPLIFY>();
+            if (amp > 0) {
+                score += std::min(amp, playablePowers) * 10.0;
+            }
+        }
+        const int dup = bc.player.getStatus<PlayerStatus::DUPLICATION>();
+        const int totalPlayable = playableAttacks + playableSkills + playablePowers;
+        if (dup > 0 && totalPlayable > 0) {
+            score += std::min(dup, totalPlayable) * 10.0;
+        }
     }
 
     // 4. プレイヤーの永続スケーリング・パワー価値（短期探索の近視眼を防ぐ）
@@ -481,6 +608,12 @@ inline std::vector<BeamNode> expandSingleTurn(
                 continue;
             }
 
+            const bool isCardSelect = (node.bc.inputState == InputState::CARD_SELECT);
+            std::vector<BeamNode> selectChildren;
+            if (isCardSelect) {
+                selectChildren.reserve(actions.size());
+            }
+
             for (const auto &act : actions) {
                 BeamNode child;
                 child.bc = node.bc;
@@ -499,10 +632,45 @@ inline std::vector<BeamNode> expandSingleTurn(
                     continue;
                 }
 
-                const std::uint64_t h = hashBattleState(child.bc);
-                if (visitedTurnStates.insert(h).second) {
+                if (isCardSelect) {
                     child.score = evaluateBattleState(child.bc, root, cfg, true);
-                    nextFrontier.push_back(std::move(child));
+                    selectChildren.push_back(std::move(child));
+                } else {
+                    const std::uint64_t h = hashBattleState(child.bc, false);
+                    if (visitedTurnStates.insert(h).second) {
+                        child.score = evaluateBattleState(child.bc, root, cfg, true);
+                        nextFrontier.push_back(std::move(child));
+                    }
+                }
+            }
+
+            // CARD_SELECT（Headbutt / Seek 等）の大量分岐がターン内ビーム枠を食い潰さないよう、
+            // 1 つの選択ノードから次階層へ送る候補は上位 2 件（異なるトップカード）までに制限する。
+            // 山札トップ配置系（Headbutt / Warcry）は今ターン盤面スコアが全候補で同点になるため、
+            // トップカードのレア度・強化状況でタイブレークして強カード（Reaper 等）を取りこぼさない。
+            if (isCardSelect && !selectChildren.empty()) {
+                constexpr int kMaxSelectFanout = 2;
+                auto selectRank = [](const BeamNode &n) {
+                    double s = n.score;
+                    if (!n.bc.cards.drawPile.empty()) {
+                        s += scoreCardQuality(n.bc.cards.drawPile.back()) * 0.25;
+                    }
+                    return s;
+                };
+                std::sort(
+                    selectChildren.begin(),
+                    selectChildren.end(),
+                    [&](const BeamNode &a, const BeamNode &b) { return selectRank(a) > selectRank(b); }
+                );
+                int pushed = 0;
+                for (auto &sc : selectChildren) {
+                    const std::uint64_t h = hashBattleState(sc.bc, true);
+                    if (visitedTurnStates.insert(h).second) {
+                        nextFrontier.push_back(std::move(sc));
+                        if (++pushed >= kMaxSelectFanout) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -536,14 +704,22 @@ inline std::vector<BeamNode> expandSingleTurn(
     }
 
     // 終了盤面をスコア降順で上位 inter_turn_beam 件に絞る（重複排除あり）
+    // 同点時は山札トップのカード質（Headbutt 等の成果）を微小タイブレークにする
+    auto endRank = [](const BeamNode &n) {
+        double s = n.score;
+        if (n.bc.outcome == Outcome::UNDECIDED && !n.bc.cards.drawPile.empty()) {
+            s += scoreCardQuality(n.bc.cards.drawPile.back()) * 0.05;
+        }
+        return s;
+    };
     std::sort(finished.begin(), finished.end(),
-              [](const BeamNode &a, const BeamNode &b) { return a.score > b.score; });
+              [&](const BeamNode &a, const BeamNode &b) { return endRank(a) > endRank(b); });
 
     std::vector<BeamNode> pruned;
     pruned.reserve(cfg.inter_turn_beam);
     std::unordered_set<std::uint64_t> seenEnd;
     for (auto &n : finished) {
-        const std::uint64_t h = hashBattleState(n.bc);
+        const std::uint64_t h = hashBattleState(n.bc, false);
         if (seenEnd.insert(h).second) {
             pruned.push_back(std::move(n));
             if (static_cast<int>(pruned.size()) >= cfg.inter_turn_beam) {
@@ -568,6 +744,7 @@ inline SubtreeOutcome evaluateSubtreeMultiTurn(
     const std::string &firstActionLabel,
     bool firstActionEndedTurn,
     int rootTurn,
+    int rootEnergy,
     const RootResources &root,
     const CombatSearchConfig &cfg,
     bool recordPv,
@@ -599,7 +776,13 @@ inline SubtreeOutcome evaluateSubtreeMultiTurn(
         currentBeam.push_back(std::move(initNode));
     } else {
         // まず現在ターンの残りを展開
-        currentBeam = expandSingleTurn(initNode, root, cfg, recordPv, nodesExpanded);
+        // 0 コスト手（Flex 等）やエナジー増加手は残り探索空間が広いため、
+        // 1 コスト手よりビーム枠が希釈されないよう初ターンの保持幅を少し広げる
+        CombatSearchConfig firstTurnCfg = cfg;
+        if (afterFirstAction.player.energy >= rootEnergy) {
+            firstTurnCfg.inter_turn_beam = cfg.inter_turn_beam + 2;
+        }
+        currentBeam = expandSingleTurn(initNode, root, firstTurnCfg, recordPv, nodesExpanded);
     }
 
     // 今ターン中にリーサルできる手があるかチェック
@@ -727,6 +910,7 @@ inline CombatSearchResult searchBattleDeterminized(
                 result.candidates[i].label,
                 endedTurn,
                 rootTurn,
+                worldBc.player.energy,
                 root,
                 cfg,
                 true,
@@ -756,10 +940,13 @@ inline CombatSearchResult searchBattleDeterminized(
         ce.lethal_rate *= invD;
     }
 
-    std::sort(result.candidates.begin(), result.candidates.end(),
-              [](const CandidateEval &a, const CandidateEval &b) {
-                  return a.mean_score > b.mean_score;
-              });
+    std::stable_sort(result.candidates.begin(), result.candidates.end(),
+                     [](const CandidateEval &a, const CandidateEval &b) {
+                         if (std::abs(a.mean_score - b.mean_score) > 1e-6) {
+                             return a.mean_score > b.mean_score;
+                         }
+                         return false;
+                     });
 
     result.best_action_index = result.candidates.front().action_index;
     return result;

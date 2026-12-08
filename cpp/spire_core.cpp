@@ -309,7 +309,7 @@ public:
     CombatSearchResult searchBattle(
         int determinizations = 8,
         int lookahead_turns = 1,
-        int intra_turn_beam = 16,
+        int intra_turn_beam = 24,
         int inter_turn_beam = 4,
         int max_actions_per_turn = 14,
         std::uint64_t rng_seed = 42
@@ -744,7 +744,7 @@ static CombatSearchResult searchBattleSnapshotPy(
     const py::dict &snapDict,
     int determinizations = 8,
     int lookahead_turns = 1,
-    int intra_turn_beam = 16,
+    int intra_turn_beam = 24,
     int inter_turn_beam = 4,
     int max_actions_per_turn = 14,
     std::uint64_t rng_seed = 42
@@ -890,7 +890,7 @@ PYBIND11_MODULE(spire_core, m) {
           py::arg("snapshot"),
           py::arg("determinizations") = 8,
           py::arg("lookahead_turns") = 1,
-          py::arg("intra_turn_beam") = 16,
+          py::arg("intra_turn_beam") = 24,
           py::arg("inter_turn_beam") = 4,
           py::arg("max_actions_per_turn") = 14,
           py::arg("rng_seed") = 42,
@@ -955,7 +955,7 @@ PYBIND11_MODULE(spire_core, m) {
         .def("search_battle", &spire::SpireEnv::searchBattle,
              py::arg("determinizations") = 8,
              py::arg("lookahead_turns") = 1,
-             py::arg("intra_turn_beam") = 16,
+             py::arg("intra_turn_beam") = 24,
              py::arg("inter_turn_beam") = 4,
              py::arg("max_actions_per_turn") = 14,
              py::arg("rng_seed") = 42)

@@ -585,7 +585,7 @@ class CommAdvisor:
                 snapshot=snapshot,
                 determinizations=det,
                 lookahead_turns=lookahead,
-                intra_turn_beam=16,
+                intra_turn_beam=24,
                 inter_turn_beam=4,
                 max_actions_per_turn=14,
                 rng_seed=(42 + self._search_step_counter * 7919) & 0xFFFFFFFFFFFFFFFF,

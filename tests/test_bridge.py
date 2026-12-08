@@ -1177,3 +1177,117 @@ def test_astrolabe_multi_select_grid_no_toggle_loop() -> None:
     # 3枚選択完了後 (confirm 出現) -> CONFIRM を選択
     adv3 = advisor.advise(_make_astro_msg([cards[0], cards[1], cards[2]], ["choose", "confirm"]))
     assert adv3.best_command == "CONFIRM"
+
+
+def test_cpp_search_flex_before_attacks_and_headbutt() -> None:
+    """0コストのFlex+とHeadbutt等の攻撃カードが手札にある際、攻撃より先にFlex+を優先できること。"""
+    # シナリオ 1: Headbutt(9) + Strike(6) + Flex+(+4) vs HP23 の敵 -> Flex+先行のみ確定リーサル(13+10=23)
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=1)
+    lethal_flex_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1, "floor": 5, "ascension_level": 20, "current_hp": 50, "max_hp": 75, "gold": 100,
+            "room_type": "MonsterRoom", "screen_type": "NONE", "keys": {}, "deck": [], "relics": [], "potions": [],
+            "combat_state": {
+                "turn": 2,
+                "player": {"current_hp": 50, "max_hp": 75, "energy": 2, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Headbutt", "name": "ヘッドバット", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Flex", "name": "フレックス+", "upgrades": 1, "cost": 0, "is_playable": True, "has_target": False, "type": "SKILL"},
+                ],
+                "draw_pile": [
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                ],
+                "discard_pile": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                    {"id": "Cleave", "name": "なぎ払い", "upgrades": 0, "cost": 1},
+                    {"id": "Bash", "name": "強打", "upgrades": 0, "cost": 2},
+                    {"id": "Anger", "name": "怒り", "upgrades": 0, "cost": 0},
+                    {"id": "Shrug It Off", "name": "受け流し", "upgrades": 0, "cost": 1},
+                ],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "JawWorm", "name": "ジョーワーム", "current_hp": 23, "max_hp": 44, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "ATTACK",
+                        "move_base_damage": 12, "move_adjusted_damage": 12, "move_hits": 1, "powers": [],
+                    }
+                ],
+            },
+        },
+    }
+    adv1 = advisor.advise(lethal_flex_msg)
+    assert adv1.best_command == "PLAY 3"
+    assert adv1.candidates[0].win_rate == 1.0
+
+    # シナリオ 2: F18 ビャード×3 + 捨て札8枚(Reaper含む) の分岐が多い盤面でも、攻撃カード(Headbutt/Cleave)をFlex+より先に打たないこと
+    byrd_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 2, "floor": 18, "ascension_level": 20, "current_hp": 65, "max_hp": 75, "gold": 120,
+            "room_type": "MonsterRoom", "screen_type": "NONE", "keys": {}, "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "バーニングブラッド"}], "potions": [],
+            "combat_state": {
+                "turn": 3,
+                "player": {"current_hp": 65, "max_hp": 75, "energy": 3, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Headbutt", "name": "ヘッドバット", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Disarm", "name": "武装解除", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "SKILL"},
+                    {"id": "Flex", "name": "フレックス+", "upgrades": 1, "cost": 0, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Cleave", "name": "なぎ払い", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "ATTACK"},
+                ],
+                "draw_pile": [
+                    {"id": "AscendersBane", "name": "アセンダーの災厄", "upgrades": 0, "cost": -2},
+                    {"id": "Battle Trance", "name": "戦闘トランス", "upgrades": 0, "cost": 0},
+                    {"id": "Shrug It Off", "name": "受け流し", "upgrades": 0, "cost": 1},
+                    {"id": "Anger", "name": "怒り", "upgrades": 0, "cost": 0},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                ],
+                "discard_pile": [
+                    {"id": "Cleave", "name": "なぎ払い", "upgrades": 0, "cost": 1},
+                    {"id": "Twin Strike", "name": "ツインストライク+", "upgrades": 1, "cost": 1},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Reaper", "name": "死神", "upgrades": 0, "cost": 2},
+                    {"id": "Ghostly Armor", "name": "霊体の鎧+", "upgrades": 1, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                    {"id": "Bash", "name": "強打+", "upgrades": 1, "cost": 2},
+                ],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "Byrd", "name": "ビャード", "current_hp": 22, "max_hp": 31, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "ATTACK",
+                        "move_base_damage": 10, "move_adjusted_damage": 10, "move_hits": 1,
+                        "powers": [{"id": "Vulnerable", "amount": 2}, {"id": "Flight", "amount": 4}],
+                    },
+                    {
+                        "id": "Byrd", "name": "ビャード", "current_hp": 23, "max_hp": 31, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "BUFF",
+                        "move_base_damage": -1, "move_adjusted_damage": -1, "move_hits": 1,
+                        "powers": [{"id": "Vulnerable", "amount": 2}, {"id": "Flight", "amount": 4}],
+                    },
+                    {
+                        "id": "Byrd", "name": "ビャード", "current_hp": 24, "max_hp": 31, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "ATTACK",
+                        "move_base_damage": 0, "move_adjusted_damage": 0, "move_hits": 6,
+                        "powers": [{"id": "Vulnerable", "amount": 2}, {"id": "Flight", "amount": 4}],
+                    },
+                ],
+            },
+        },
+    }
+    for _ in range(5):
+        adv2 = advisor.advise(byrd_msg)
+        # 1位が攻撃カード（PLAY 1 ...=Headbutt / PLAY 5=Cleave）にならないこと
+        assert not adv2.best_command.startswith("PLAY 1 ")
+        assert adv2.best_command != "PLAY 5"
+
