@@ -1440,4 +1440,95 @@ def test_autoplay_delay_event_effect_guard_and_web_api() -> None:
     assert elapsed < 0.6
 
 
+def test_cpp_search_flex_dominance_boss_lookahead_and_enrage_exception() -> None:
+    """ボス戦2ターン先読みでもFlex+が攻撃カードに逆転されず、逆にGremlin Nob(Enrage)では例外扱いされること。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=8, search_lookahead=2)
+
+    # 1. ボス戦(Champ, lookahead=2): Flex+ と Twin Strike / Cleave / Headbutt があるとき攻撃カードが Flex+ を抜かないこと
+    champ_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 2, "floor": 33, "ascension_level": 20, "current_hp": 40, "max_hp": 40, "gold": 100,
+            "room_type": "MonsterRoomBoss", "screen_type": "NONE", "keys": {}, "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "バーニングブラッド"}], "potions": [],
+            "combat_state": {
+                "turn": 5,
+                "player": {
+                    "current_hp": 40, "max_hp": 40, "energy": 2, "block": 9,
+                    "powers": [{"id": "Strength", "amount": 4}, {"id": "Weakened", "amount": 2}],
+                },
+                "hand": [
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Cleave", "name": "なぎ払い", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "ATTACK"},
+                    {"id": "Headbutt", "name": "ヘッドバット", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Flex", "name": "フレックス+", "upgrades": 1, "cost": 0, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Twin Strike", "name": "ツインストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                ],
+                "draw_pile": [
+                    {"id": "Anger", "name": "怒り", "upgrades": 0, "cost": 0},
+                    {"id": "Shrug It Off", "name": "受け流し", "upgrades": 0, "cost": 1},
+                    {"id": "Spot Weakness", "name": "弱点発見+", "upgrades": 1, "cost": 1},
+                ],
+                "discard_pile": [
+                    {"id": "Battle Trance", "name": "バトルトランス+", "upgrades": 1, "cost": 0},
+                    {"id": "Reaper", "name": "死神+", "upgrades": 1, "cost": 2},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1},
+                ],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "Champ", "name": "チャンプ", "current_hp": 339, "max_hp": 440, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "ATTACK_DEBUFF",
+                        "move_base_damage": 9, "move_adjusted_damage": 9, "move_hits": 1, "powers": [],
+                    }
+                ],
+            },
+        },
+    }
+    for _ in range(4):
+        adv = advisor.advise(champ_msg)
+        # 攻撃カード(PLAY 2=Cleave, PLAY 3 0=Headbutt, PLAY 5 0=Twin Strike)が1位にならないこと
+        assert adv.best_command not in ("PLAY 2", "PLAY 3 0", "PLAY 5 0")
+
+    # 2. 例外盤面: Gremlin Nob (Enrage 3) に対し残りHP70・手札 Flex(未強化+2) + Strike(6) のみでは
+    #    Enrage で敵筋力+3 を与えてしまうため、Flex 強制にならず Strike 先行も許容されること
+    nob_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1, "floor": 7, "ascension_level": 20, "current_hp": 70, "max_hp": 75, "gold": 100,
+            "room_type": "MonsterRoomElite", "screen_type": "NONE", "keys": {}, "deck": [], "relics": [], "potions": [],
+            "combat_state": {
+                "turn": 2,
+                "player": {"current_hp": 70, "max_hp": 75, "energy": 1, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Flex", "name": "フレックス", "upgrades": 0, "cost": 0, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                ],
+                "draw_pile": [
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                ],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "GremlinNob", "name": "グレムリンノブ", "current_hp": 70, "max_hp": 85, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "ATTACK",
+                        "move_base_damage": 16, "move_adjusted_damage": 16, "move_hits": 1,
+                        "powers": [{"id": "Anger", "amount": 3}],
+                    }
+                ],
+            },
+        },
+    }
+    adv_nob = advisor.advise(nob_msg)
+    assert adv_nob.best_command == "PLAY 2 0"  # Enrage 誘発を避けて Strike のみ実行
+
+
+
 

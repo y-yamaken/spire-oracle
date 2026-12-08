@@ -106,6 +106,77 @@ inline int getCardPlayOrdering(CardId id) {
     }
 }
 
+// 0 コストの Flex / Flex+ が手札にあり、スキル／プレイ枚数ペナルティ要素が無い安全な盤面か判定する
+// （真のとき、Fiend Fire / Flechettes を除く通常攻撃を Flex より先に打つ手は厳密な下位互換になる）
+inline bool canSafelyForceFlexBeforeAttack(const BattleContext &bc) {
+    if (bc.outcome != Outcome::UNDECIDED ||
+        bc.inputState != InputState::PLAYER_NORMAL ||
+        !bc.isCardPlayAllowed()) {
+        return false;
+    }
+
+    // プレイヤー側のスキル使用・枚数制限・廃棄変化ペナルティがある場合は介入しない
+    if (bc.player.hasStatus<PlayerStatus::HEX>() ||
+        bc.player.hasStatus<PlayerStatus::CORRUPTION>() ||
+        bc.player.hasRelic<RelicId::VELVET_CHOKER>() ||
+        bc.player.hasRelic<RelicId::POCKETWATCH>()) {
+        return false;
+    }
+    if (bc.player.hasRelic<RelicId::INK_BOTTLE>() && bc.player.inkBottleCounter >= 9) {
+        return false;
+    }
+
+    // 敵側のスキル反応・枚数カウント・被ダメペナルティがある場合は介入しない
+    for (int i = 0; i < bc.monsters.monsterCount; ++i) {
+        const auto &m = bc.monsters.arr[i];
+        if (m.isDeadOrEscaped() || m.isHalfDead()) {
+            continue;
+        }
+        if (m.hasStatus<MonsterStatus::ENRAGE>() ||
+            m.hasStatus<MonsterStatus::TIME_WARP>() ||
+            m.hasStatus<MonsterStatus::BEAT_OF_DEATH>()) {
+            return false;
+        }
+    }
+
+    bool hasFreePlayableFlex = false;
+    bool hasPlayableAttack = false;
+    for (int i = 0; i < bc.cards.cardsInHand; ++i) {
+        const auto &c = bc.cards.hand[i];
+        if (c.id == CardId::PAIN || c.id == CardId::NORMALITY) {
+            return false;
+        }
+        if (!c.canUseOnAnyTarget(bc)) {
+            continue;
+        }
+        if (c.id == CardId::FLEX && (c.isFreeToPlay(bc) || c.costForTurn == 0)) {
+            hasFreePlayableFlex = true;
+        } else if (c.getType() == CardType::ATTACK) {
+            hasPlayableAttack = true;
+        }
+    }
+    return hasFreePlayableFlex && hasPlayableAttack;
+}
+
+// Flex より先に打つと厳密に損する通常攻撃カードか判定する（手札枚数依存攻撃は除外）
+inline bool isAttackDominatedByFlex(const BattleContext &bc, const search::Action &act) {
+    if (act.getActionType() != search::ActionType::CARD) {
+        return false;
+    }
+    const int handIdx = act.getSourceIdx();
+    if (handIdx < 0 || handIdx >= bc.cards.cardsInHand) {
+        return false;
+    }
+    const auto &c = bc.cards.hand[handIdx];
+    if (c.getType() != CardType::ATTACK) {
+        return false;
+    }
+    if (c.id == CardId::FIEND_FIRE || c.id == CardId::FLECHETTES) {
+        return false;
+    }
+    return true;
+}
+
 // 戦闘中の全合法手を列挙する（同一カード手札の重複は枝刈り）
 inline std::vector<search::Action> enumerateBattleActions(const BattleContext &bc) {
     std::vector<search::Action> actions;
@@ -609,12 +680,16 @@ inline std::vector<BeamNode> expandSingleTurn(
             }
 
             const bool isCardSelect = (node.bc.inputState == InputState::CARD_SELECT);
+            const bool forceFlexFirst = !isCardSelect && canSafelyForceFlexBeforeAttack(node.bc);
             std::vector<BeamNode> selectChildren;
             if (isCardSelect) {
                 selectChildren.reserve(actions.size());
             }
 
             for (const auto &act : actions) {
+                if (forceFlexFirst && isAttackDominatedByFlex(node.bc, act)) {
+                    continue;
+                }
                 BeamNode child;
                 child.bc = node.bc;
                 if (recordPv && node.pv.size() < 6) {
@@ -938,6 +1013,32 @@ inline CombatSearchResult searchBattleDeterminized(
         ce.expected_damage *= invD;
         ce.win_rate *= invD;
         ce.lethal_rate *= invD;
+    }
+
+    // 安全に 0 コスト Flex を先行できる盤面では、2 ターン先リシャッフルの乱数ノイズで
+    // 攻撃カード先行（完全下位互換）が Flex 先行を逆転しないよう上限クランプする
+    if (canSafelyForceFlexBeforeAttack(rootBc)) {
+        double bestFlexScore = -1e18;
+        bool hasFlexCand = false;
+        for (int i = 0; i < numActions; ++i) {
+            const auto &act = rootActions[i];
+            if (act.getActionType() == search::ActionType::CARD) {
+                const int hIdx = act.getSourceIdx();
+                if (hIdx >= 0 && hIdx < rootBc.cards.cardsInHand &&
+                    rootBc.cards.hand[hIdx].id == CardId::FLEX) {
+                    bestFlexScore = std::max(bestFlexScore, result.candidates[i].mean_score);
+                    hasFlexCand = true;
+                }
+            }
+        }
+        if (hasFlexCand) {
+            for (int i = 0; i < numActions; ++i) {
+                if (isAttackDominatedByFlex(rootBc, rootActions[i]) &&
+                    result.candidates[i].mean_score >= bestFlexScore) {
+                    result.candidates[i].mean_score = bestFlexScore - 0.01;
+                }
+            }
+        }
     }
 
     std::stable_sort(result.candidates.begin(), result.candidates.end(),
