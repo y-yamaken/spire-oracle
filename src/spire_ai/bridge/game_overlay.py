@@ -140,20 +140,24 @@ def compute_overlay_markers(
                 # 撃破済みモンスターのスロットも保持した元の配列位置を使って座標ズレを防止
                 n_total = max(t_idx + 1, len(monsters))
                 if n_total == 1:
-                    mx = 0.68
+                    mx = 0.735
+                    box_hw, box_y1, box_y2 = 0.085, 0.42, 0.72
                 elif n_total == 2:
-                    mx = 0.57 if t_idx == 0 else 0.75
+                    mx = 0.650 if t_idx == 0 else 0.800
+                    box_hw, box_y1, box_y2 = 0.075, 0.46, 0.72
                 elif n_total == 3:
-                    mx = (0.54, 0.69, 0.84)[min(t_idx, 2)]
+                    mx = (0.57, 0.71, 0.85)[min(t_idx, 2)]
+                    box_hw, box_y1, box_y2 = 0.068, 0.46, 0.72
                 else:
                     span = min(0.42, 0.13 * (n_total - 1))
-                    mx = (0.68 - span * 0.5) + (span * t_idx / max(1, n_total - 1))
+                    mx = (0.70 - span * 0.5) + (span * t_idx / max(1, n_total - 1))
+                    box_hw, box_y1, box_y2 = 0.064, 0.46, 0.72
                 boxes.append(
                     OverlayBox(
-                        x1=_clamp01(mx - 0.068),
-                        y1=0.46,
-                        x2=_clamp01(mx + 0.068),
-                        y2=0.72,
+                        x1=_clamp01(mx - box_hw),
+                        y1=box_y1,
+                        x2=_clamp01(mx + box_hw),
+                        y2=box_y2,
                         tag="🎯 TARGET",
                         color="#f87171",
                     )
@@ -358,8 +362,14 @@ def compute_overlay_markers(
             side = "左端" if mx_col <= 1 else ("やや左" if mx_col == 2 else ("中央" if mx_col == 3 else ("やや右" if mx_col == 4 else "右端")))
             title = f"{prefix}{delay_note}: マップ {side} (列 {mx_col + 1}/7, {my_row + 1}段目) [{m_room}]"
             # マップ 7 列 (0..6) の実測横位置: x ≈ 0.285 + col * 0.068
+            # 縦位置は全 15 段 (0..14) の実測スクロールカーブで追従
             gx = _clamp01(0.285 + mx_col * 0.068)
-            gy = 0.765 if my_row == 0 else (0.64 if my_row <= 2 else 0.56)
+            _MAP_ROW_Y = (
+                0.78, 0.76, 0.72, 0.68, 0.66,
+                0.64, 0.60, 0.56, 0.55, 0.55,
+                0.50, 0.48, 0.44, 0.44, 0.415,
+            )
+            gy = _MAP_ROW_Y[max(0, min(my_row, len(_MAP_ROW_Y) - 1))]
             lines.append(OverlayLine(x1=gx, y1=0.18, x2=gx, y2=0.88, color="#fbbf24"))
             boxes.append(
                 OverlayBox(
@@ -379,12 +389,62 @@ def compute_overlay_markers(
                     y1=0.18,
                     x2=0.60,
                     y2=0.44,
-                    tag="▼ BOSS",
+                    tag="▲ BOSS",
                     color="#f87171",
+                    tag_below=True,
                 )
             )
 
-    # 8. CONFIRM（青決定ボタン） / PROCEED（赤進む矢印） 共通ボタン
+    # 8. ショップ画面 (SHOP_SCREEN: 上段カード5 / 下段無色2 / レリック3 / ポーション3 / 除去 / 立ち去る)
+    elif raw_screen == "SHOP_SCREEN":
+        shop_slots = st.get("shop_slots") if isinstance(st.get("shop_slots"), dict) else {}
+        slot_info = shop_slots.get(cmd.upper()) or shop_slots.get(cmd)
+        if isinstance(slot_info, dict):
+            kind = str(slot_info.get("kind", ""))
+            slot = int(slot_info.get("slot", 0))
+            if kind == "purge":
+                boxes.append(
+                    OverlayBox(x1=0.745, y1=0.550, x2=0.885, y2=0.880, tag="▼ カード除去", color="#fbbf24")
+                )
+            elif kind == "card":
+                if slot < 5:
+                    cx = 0.215 + slot * 0.150
+                    boxes.append(
+                        OverlayBox(
+                            x1=_clamp01(cx - 0.068), y1=0.165, x2=_clamp01(cx + 0.068), y2=0.505,
+                            tag="▼ 購入", color="#fbbf24",
+                        )
+                    )
+                else:
+                    cx = 0.215 + (slot - 5) * 0.150
+                    boxes.append(
+                        OverlayBox(
+                            x1=_clamp01(cx - 0.068), y1=0.545, x2=_clamp01(cx + 0.068), y2=0.885,
+                            tag="▼ 購入", color="#fbbf24",
+                        )
+                    )
+            elif kind == "relic":
+                cx = 0.520 + min(slot, 2) * 0.078
+                boxes.append(
+                    OverlayBox(
+                        x1=_clamp01(cx - 0.036), y1=0.600, x2=_clamp01(cx + 0.036), y2=0.720,
+                        tag="▼ レリック", color="#fbbf24",
+                    )
+                )
+            elif kind == "potion":
+                cx = 0.520 + min(slot, 2) * 0.078
+                boxes.append(
+                    OverlayBox(
+                        x1=_clamp01(cx - 0.036), y1=0.780, x2=_clamp01(cx + 0.036), y2=0.890,
+                        tag="▼ ポーション", color="#fbbf24",
+                    )
+                )
+        elif cmd.upper() in ("LEAVE", "CANCEL", "PROCEED"):
+            boxes.append(
+                OverlayBox(x1=0.005, y1=0.795, x2=0.145, y2=0.870, tag="▶ 立ち去る", color="#38bdf8")
+            )
+
+    # 9. CONFIRM（青決定ボタン） / PROCEED（赤進む矢印） 共通ボタン
     if not boxes and cmd.upper() == "CONFIRM":
         boxes.append(
             OverlayBox(

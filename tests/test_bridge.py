@@ -1595,7 +1595,7 @@ def test_overlay_markers_and_separate_battle_macro_delays() -> None:
     assert len(ov_map.lines) == 1
     assert len(ov_map.boxes) == 1
 
-    # 3b. 右の敵撃破後に左の敵(idx=0)だけ残った場合も元の左スロット座標(x<0.62)を維持すること
+    # 3b. 右の敵撃破後に左の敵(idx=0)だけ残った場合も元の左スロット座標(x<0.70)を維持すること
     left_rem_adv = _mk_advice(
         "NONE", True, "PLAY 1 0",
         [AdviceCandidate(rank=1, action_index=0, command="PLAY 1 0", label="Play ストライク -> スライムS", score=100.0, reason="")],
@@ -1608,7 +1608,7 @@ def test_overlay_markers_and_separate_battle_macro_delays() -> None:
     )
     ov_left = compute_overlay_markers(left_rem_adv)
     assert ov_left is not None and len(ov_left.boxes) == 2
-    assert (ov_left.boxes[1].x1 + ov_left.boxes[1].x2) / 2.0 < 0.62
+    assert (ov_left.boxes[1].x1 + ov_left.boxes[1].x2) / 2.0 < 0.70
 
     # 3c. Neow(左寄せ) vs 通常イベント(右寄せ・ロック行あり)
     neow_adv = _mk_advice(
@@ -1630,6 +1630,21 @@ def test_overlay_markers_and_separate_battle_macro_delays() -> None:
     )
     ov_idol = compute_overlay_markers(idol_adv)
     assert ov_idol is not None and ov_idol.boxes[0].x1 > 0.40
+
+    # 3d. ショップ画面（カード除去・レリック購入・立ち去る）の枠が生成されること
+    shop_purge_adv = _mk_advice(
+        "SHOP_SCREEN", False, "CHOOSE 0",
+        [AdviceCandidate(rank=1, action_index=0, command="CHOOSE 0", label="Remove Card (75g)", score=120.0, reason="呪い削除")],
+        extra_state={"shop_slots": {"CHOOSE 0": {"kind": "purge", "slot": 0}, "CHOOSE 7": {"kind": "relic", "slot": 0}}},
+    )
+    ov_purge = compute_overlay_markers(shop_purge_adv)
+    assert ov_purge is not None and len(ov_purge.boxes) == 1 and ov_purge.boxes[0].x1 >= 0.74
+
+    ov_relic = compute_overlay_markers(shop_purge_adv, command="CHOOSE 7")
+    assert ov_relic is not None and len(ov_relic.boxes) == 1 and 0.48 <= ov_relic.boxes[0].x1 <= 0.56
+
+    ov_leave = compute_overlay_markers(shop_purge_adv, command="LEAVE")
+    assert ov_leave is not None and len(ov_leave.boxes) == 1 and ov_leave.boxes[0].x1 < 0.05
 
     # 4. 戦闘ウェイト(0ms) と 非戦闘ウェイト(1200ms) が独立して機能する
     assert compute_autoplay_delay_sec(battle_adv, 0, "NONE", macro_delay_ms=1200) == 0.0

@@ -674,18 +674,21 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
                         meta["select_type"] = state.get("card_select", {}).get("select_type", "UPGRADE")
                 elif screen_type == "SHOP_SCREEN":
                     low = ch_str.lower()
+                    shop_slots = state.setdefault("shop_slots", {})
                     if "purge" in low:
                         meta["shop_kind"] = "purge"
                         meta["price"] = int(screen_state_obj.get("purge_cost", 75))
+                        shop_slots[f"CHOOSE {idx}"] = {"kind": "purge", "slot": 0}
                     else:
-                        for sc in screen_state_obj.get("cards") or []:
+                        for c_i, sc in enumerate(screen_state_obj.get("cards") or []):
                             if str(sc.get("name", "")).lower() == low or str(sc.get("id", "")).lower() == low:
                                 meta["shop_kind"] = "card"
                                 meta["price"] = int(sc.get("price", 0))
                                 meta["card_obj"] = _build_encoded_card_dict(sc)
+                                shop_slots[f"CHOOSE {idx}"] = {"kind": "card", "slot": c_i}
                                 break
                         if "shop_kind" not in meta:
-                            for sr in screen_state_obj.get("relics") or []:
+                            for r_i, sr in enumerate(screen_state_obj.get("relics") or []):
                                 if str(sr.get("name", "")).lower() == low or str(sr.get("id", "")).lower() == low:
                                     meta["shop_kind"] = "relic"
                                     meta["price"] = int(sr.get("price", 0))
@@ -695,6 +698,14 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
                                         "canonical_name": str(sr.get("id", sr.get("name", ch_str))),
                                         "data": int(sr.get("counter", 0)),
                                     }
+                                    shop_slots[f"CHOOSE {idx}"] = {"kind": "relic", "slot": r_i}
+                                    break
+                        if "shop_kind" not in meta:
+                            for p_i, sp in enumerate(screen_state_obj.get("potions") or []):
+                                if str(sp.get("name", "")).lower() == low or str(sp.get("id", "")).lower() == low:
+                                    meta["shop_kind"] = "potion"
+                                    meta["price"] = int(sp.get("price", 0))
+                                    shop_slots[f"CHOOSE {idx}"] = {"kind": "potion", "slot": p_i}
                                     break
                 actions.append(
                     CommAction(
