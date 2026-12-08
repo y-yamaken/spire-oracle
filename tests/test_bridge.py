@@ -1291,3 +1291,94 @@ def test_cpp_search_flex_before_attacks_and_headbutt() -> None:
         assert not adv2.best_command.startswith("PLAY 1 ")
         assert adv2.best_command != "PLAY 5"
 
+
+def test_combat_potion_card_reward_does_not_skip_post_combat_reward() -> None:
+    """戦闘中ポーション(AttackPotion等)のCARD_REWARDでスキップせず獲得し、戦闘後のカード報酬も開けること。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True)
+
+    # 1. F27 戦闘中 AttackPotion による一時 CARD_REWARD（room_phase=COMBAT）
+    combat_potion_reward_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "skip"],
+        "game_state": {
+            "act": 2, "floor": 27, "ascension_level": 20, "current_hp": 65, "max_hp": 75, "gold": 120,
+            "room_type": "MonsterRoom", "room_phase": "COMBAT", "screen_type": "CARD_REWARD",
+            "choice_list": ["アッパーカット", "霊魂切断", "ボディスラム"],
+            "screen_state": {
+                "bowl_available": False,
+                "skip_available": True,
+                "cards": [
+                    {"id": "Uppercut", "name": "アッパーカット", "upgrades": 0, "cost": 2, "type": "ATTACK", "rarity": "UNCOMMON"},
+                    {"id": "Sever Soul", "name": "霊魂切断", "upgrades": 0, "cost": 2, "type": "ATTACK", "rarity": "UNCOMMON"},
+                    {"id": "Body Slam", "name": "ボディスラム", "upgrades": 0, "cost": 1, "type": "ATTACK", "rarity": "COMMON"},
+                ],
+            },
+            "combat_state": {
+                "turn": 1,
+                "player": {"current_hp": 65, "max_hp": 75, "energy": 1, "block": 0, "powers": []},
+                "hand": [],
+                "monsters": [],
+            },
+            "keys": {}, "deck": [{"id": "Strike_R", "name": "ストライク", "upgrades": 0}] * 25,
+            "relics": [], "potions": [],
+        },
+    }
+    adv_pot = advisor.advise(combat_potion_reward_msg)
+    assert adv_pot.state["is_combat_card_reward"] is True
+    assert adv_pot.best_command == "CHOOSE 0"  # スキップせず 0コスト即戦力の Uppercut を獲得
+
+    # 2. 同じ F27 の戦闘終了後 COMBAT_REWARD（カード報酬が 2 個ある Prayer Wheel 相当）
+    post_combat_two_cards = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "proceed"],
+        "game_state": {
+            "act": 2, "floor": 27, "ascension_level": 20, "current_hp": 65, "max_hp": 75, "gold": 135,
+            "room_type": "MonsterRoom", "room_phase": "COMPLETE", "screen_type": "COMBAT_REWARD",
+            "choice_list": ["card", "card"],
+            "screen_state": {"rewards": [{"reward_type": "CARD"}, {"reward_type": "CARD"}]},
+            "keys": {}, "deck": [{"id": "Strike_R", "name": "ストライク", "upgrades": 0}] * 25,
+            "relics": [], "potions": [],
+        },
+    }
+    adv_open1 = advisor.advise(post_combat_two_cards)
+    assert adv_open1.best_command == "CHOOSE 0"  # 1つ目のカード報酬を開く
+
+    # 3. 本物の戦闘後 CARD_REWARD（room_phase=COMPLETE）で微妙カードばかり -> SKIP
+    normal_skip_reward = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "skip"],
+        "game_state": {
+            "act": 2, "floor": 27, "ascension_level": 20, "current_hp": 65, "max_hp": 75, "gold": 135,
+            "room_type": "MonsterRoom", "room_phase": "COMPLETE", "screen_type": "CARD_REWARD",
+            "choice_list": ["クラッシュ", "ワイルドストライク", "激突"],
+            "screen_state": {
+                "bowl_available": False,
+                "skip_available": True,
+                "cards": [
+                    {"id": "Clash", "name": "クラッシュ", "upgrades": 0, "cost": 0, "type": "ATTACK", "rarity": "COMMON"},
+                    {"id": "Wild Strike", "name": "ワイルドストライク", "upgrades": 0, "cost": 1, "type": "ATTACK", "rarity": "COMMON"},
+                    {"id": "Searing Blow", "name": "灼熱の一撃", "upgrades": 0, "cost": 2, "type": "ATTACK", "rarity": "UNCOMMON"},
+                ],
+            },
+            "keys": {}, "deck": [{"id": "Strike_R", "name": "ストライク", "upgrades": 0}] * 25,
+            "relics": [], "potions": [],
+        },
+    }
+    adv_skip1 = advisor.advise(normal_skip_reward)
+    assert adv_skip1.state["is_combat_card_reward"] is False
+    assert adv_skip1.best_command == "SKIP"
+
+    # 4. COMBAT_REWARD に戻ると 1つ目(CHOOSE 0)はスキップ済みなので 2つ目(CHOOSE 1)を開く
+    adv_open2 = advisor.advise(post_combat_two_cards)
+    assert adv_open2.best_command == "CHOOSE 1"
+
+    # 5. 2つ目も SKIP すると、戻った COMBAT_REWARD で無限ループせず PROCEED を選ぶ
+    adv_skip2 = advisor.advise(normal_skip_reward)
+    assert adv_skip2.best_command == "SKIP"
+    adv_done = advisor.advise(post_combat_two_cards)
+    assert adv_done.best_command == "PROCEED"
+
+

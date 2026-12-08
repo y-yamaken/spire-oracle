@@ -314,9 +314,11 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         return empty_state, []
 
     screen_type = str(gs.get("screen_type", "NONE")).upper()
+    room_phase = str(gs.get("room_phase", "")).upper()
     screen_state_obj = gs.get("screen_state") or {}
     combat = gs.get("combat_state")
     in_battle = bool(combat) and screen_type in ("NONE", "", "HAND_SELECT")
+    is_combat_card_reward = (screen_type == "CARD_REWARD") and (room_phase == "COMBAT" or bool(combat))
     mapped_screen = _map_screen_type(screen_type, in_battle)
 
     # デッキ・レリック・ポーション変換（すべて学習時と同一の sts::* 公式 enum ID を使用）
@@ -360,6 +362,8 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         "in_battle": in_battle,
         "screen_state": mapped_screen,
         "raw_screen_type": screen_type,
+        "room_phase": room_phase,
+        "is_combat_card_reward": is_combat_card_reward,
         "event_id": str(screen_state_obj.get("event_id", "")) if screen_type == "EVENT" else "",
         "act": int(gs.get("act", 1)),
         "floor_num": int(gs.get("floor", 0)),
@@ -638,6 +642,7 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
                     reward_cards = screen_state_obj.get("cards") or []
                     if idx < len(reward_cards) and isinstance(reward_cards[idx], dict):
                         meta["card_obj"] = _build_encoded_card_dict(reward_cards[idx])
+                        meta["card_cost"] = int(reward_cards[idx].get("cost", 1))
                 elif screen_type == "BOSS_REWARD":
                     boss_relics = screen_state_obj.get("relics") or []
                     if idx < len(boss_relics) and isinstance(boss_relics[idx], dict):

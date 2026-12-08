@@ -88,6 +88,8 @@ class CommAdvisor:
         self.search_det = search_det
         self.search_lookahead = search_lookahead
         self._skipped_card_reward_floor: int | None = None
+        self._skipped_card_reward_ordinals: set[tuple[int, int]] = set()
+        self._last_opened_card_reward: tuple[int, int] | None = None
         self._visited_shop_floor: int | None = None
         self._search_step_counter: int = 0
         self._match_last_picked_name: str | None = None
@@ -177,7 +179,10 @@ class CommAdvisor:
         lbl = action.label
 
         # 1. カード報酬（Pick Card / Skip）
+        # 戦闘中のポーション / Discovery による一時カード選択はデッキに永続追加されないため NN Afterstate 対象外
         if raw_screen == "CARD_REWARD" or lbl.startswith("Pick Card:"):
+            if state.get("is_combat_card_reward", False):
+                return None
             if lbl.startswith("Pick Card:"):
                 sim_s = copy.deepcopy(state)
                 card_obj = meta.get("card_obj")
@@ -481,17 +486,61 @@ class CommAdvisor:
         scored: list[tuple[float, CommAction, str, float | None]] = []
         floor_num = int(state.get("floor_num", -1))
         raw_screen = str(state.get("raw_screen_type", "")).upper()
+        is_combat_card_reward = bool(state.get("is_combat_card_reward", False))
 
+        # 戦闘中のポーション (Attack/Skill/Power/Colorless Potion) や Discovery 等の 3 択画面は、
+        # デッキ肥大なしの 0 コスト一時カード獲得なので通常報酬のスキップ基準を適用せず最良カードを選ぶ
+        if is_combat_card_reward:
+            for a in comm_actions:
+                if a.command == "SKIP" or a.label.startswith("Proceed / Skip"):
+                    scored.append((5.0, a, "戦闘中の一時カード選択は原則獲得を優先", None))
+                    continue
+                cobj = a.meta.get("card_obj") if isinstance(a.meta.get("card_obj"), dict) else {}
+                cname = str(cobj.get("name", ""))
+                base = float(CARD_BASE_SCORE.get(cname, 55.0))
+                rarity = int(cobj.get("rarity", 0))
+                ctype = int(cobj.get("type", 0))
+                upgraded = bool(cobj.get("upgraded", False))
+                orig_cost = int(a.meta.get("card_cost", 1))
+                # 0 コスト化されるため元コスト 2〜3 の重カードほど即戦力価値が高い
+                cost_bonus = 14.0 if orig_cost >= 3 else (9.0 if orig_cost == 2 else 0.0)
+                rarity_bonus = 10.0 if rarity == 2 else (4.0 if rarity == 1 else 0.0)
+                upg_bonus = 10.0 if upgraded else 0.0
+                if ctype in (3, 4):
+                    sc = -50.0
+                    rsn = "呪い・ステータスカードは回避"
+                else:
+                    sc = base + cost_bonus + rarity_bonus + upg_bonus
+                    rsn = f"戦闘中一時カード獲得 (0コスト即戦力 / 基本評価 {base:.0f})"
+                scored.append((sc, a, rsn, None))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return [
+                AdviceCandidate(
+                    rank=rank,
+                    action_index=a.index,
+                    command=a.command,
+                    label=a.label,
+                    score=round(sc, 2),
+                    reason=rsn,
+                    delta_win_pct=dw,
+                )
+                for rank, (sc, a, rsn, dw) in enumerate(scored[:8], start=1)
+            ]
+
+        card_reward_ordinal = 0
         for a in comm_actions:
             hc = heur_map[a.index]
             score = hc.score
             reason = hc.reason
             delta_w: float | None = None
 
-            # 同一フロアでカード報酬をすでにスキップ済みなら再度開かない（無限ループ防止）
-            if a.label.startswith("Open Card Reward") and self._skipped_card_reward_floor == floor_num:
-                score = -10.0
-                reason = "このフロアのカード報酬はすでに確認・スキップ済み"
+            # 同一フロアで当該カード報酬をすでにスキップ済みなら再度開かない（無限ループ防止・Prayer Wheel 対応）
+            if a.label.startswith("Open Card Reward"):
+                a.meta["card_reward_ordinal"] = card_reward_ordinal
+                if (floor_num, card_reward_ordinal) in self._skipped_card_reward_ordinals:
+                    score = -10.0
+                    reason = "このフロアのカード報酬はすでに確認・スキップ済み"
+                card_reward_ordinal += 1
             elif a.label == "Enter Shop" and self._visited_shop_floor == floor_num:
                 score = -10.0
                 reason = "このフロアのショップはすでに確認済み"
@@ -524,8 +573,24 @@ class CommAdvisor:
         # スキップ・退店・戦闘中GRID確定時の記憶を更新
         if scored:
             top_act = scored[0][1]
-            if raw_screen == "CARD_REWARD" and top_act.command == "SKIP":
-                self._skipped_card_reward_floor = floor_num
+            if raw_screen == "COMBAT_REWARD" and top_act.label.startswith("Open Card Reward"):
+                self._last_opened_card_reward = (floor_num, int(top_act.meta.get("card_reward_ordinal", 0)))
+            elif raw_screen == "CARD_REWARD" and not is_combat_card_reward:
+                if top_act.command == "SKIP":
+                    self._skipped_card_reward_floor = floor_num
+                    target_ord = (
+                        self._last_opened_card_reward[1]
+                        if self._last_opened_card_reward is not None and self._last_opened_card_reward[0] == floor_num
+                        else 0
+                    )
+                    self._skipped_card_reward_ordinals.add((floor_num, target_ord))
+                    self._last_opened_card_reward = None
+                elif top_act.command.startswith("CHOOSE "):
+                    # カードを実際に獲得した場合はその報酬項目が消えるため、同フロアのスキップ済みインデックスを整理
+                    self._last_opened_card_reward = None
+                    self._skipped_card_reward_ordinals = {
+                        (fl, od) for (fl, od) in self._skipped_card_reward_ordinals if fl != floor_num
+                    }
             elif raw_screen == "SHOP_SCREEN" and top_act.command in ("LEAVE", "CANCEL", "PROCEED"):
                 self._visited_shop_floor = floor_num
             elif raw_screen == "GRID" and str(top_act.meta.get("select_type", "")) == "COMBAT_PICK":
