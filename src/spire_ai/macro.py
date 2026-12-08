@@ -590,6 +590,10 @@ class MacroStrategy:
 
             idx = int(a.bits & 0xFF)
             if idx < len(cards):
+                if cards[idx].get("already_selected", False):
+                    # 複数枚選択画面（アストロラーベ・空の檻等）で選択済みカードを再度選んで解除する無限ループを防止
+                    scored.append(MacroCandidate(a.index, lbl, -200.0, "選択済みカード（トグル解除を回避）"))
+                    continue
                 cname = cards[idx]["name"]
                 upgraded = bool(cards[idx]["upgraded"])
             else:

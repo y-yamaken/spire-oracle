@@ -1125,3 +1125,55 @@ def test_debug_intent_attack_and_headbutt_pv_coordination() -> None:
     adv_grid = advisor.advise(grid_msg)
     assert adv_grid.best_command == "CHOOSE 0"  # Anger ではなく計画通り Defend を回収
     assert "C++先読み計画通り" in adv_grid.candidates[0].reason
+
+
+def test_astrolabe_multi_select_grid_no_toggle_loop() -> None:
+    """アストロラーベ（全フラグFalse・num_cards=3）でStrikeを3枚重複なく選びCONFIRMできること。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True)
+    cards = [
+        {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "uuid": "u-s1", "type": "ATTACK", "rarity": "BASIC"},
+        {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "uuid": "u-s2", "type": "ATTACK", "rarity": "BASIC"},
+        {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "uuid": "u-s3", "type": "ATTACK", "rarity": "BASIC"},
+        {"id": "Bash", "name": "強打+", "upgrades": 1, "uuid": "u-b1", "type": "ATTACK", "rarity": "BASIC"},
+        {"id": "Shockwave", "name": "衝撃波", "upgrades": 0, "uuid": "u-sw1", "type": "SKILL", "rarity": "UNCOMMON"},
+    ]
+
+    def _make_astro_msg(selected: list[dict], avail: list[str]) -> dict:
+        return {
+            "in_game": True, "ready_for_command": True, "available_commands": avail,
+            "game_state": {
+                "act": 1, "floor": 17, "ascension_level": 20, "current_hp": 70, "max_hp": 75, "gold": 100,
+                "room_type": "TreasureRoomBoss", "screen_type": "GRID",
+                "choice_list": [c["name"] for c in cards],
+                "screen_state": {
+                    "cards": cards,
+                    "selected_cards": selected,
+                    "for_upgrade": False,
+                    "for_purge": False,
+                    "for_transform": False,
+                    "any_number": False,
+                    "confirm_up": ("confirm" in avail),
+                    "num_cards": 3,
+                },
+                "keys": {}, "deck": cards,
+                "relics": [{"id": "Astrolabe", "name": "アストロラーベ", "counter": -1}],
+                "potions": [],
+            },
+        }
+
+    # 0枚選択 -> TRANSFORM 判定で Shockwave ではなく Strike#0 (CHOOSE 0) を選択
+    adv0 = advisor.advise(_make_astro_msg([], ["choose"]))
+    assert adv0.state["card_select"]["select_type"] == "TRANSFORM"
+    assert adv0.best_command == "CHOOSE 0"
+
+    # 1枚選択済み (u-s1) -> トグル解除せず未選択の Strike#1 (CHOOSE 1) を選択
+    adv1 = advisor.advise(_make_astro_msg([cards[0]], ["choose"]))
+    assert adv1.best_command == "CHOOSE 1"
+
+    # 2枚選択済み (u-s1, u-s2) -> 未選択の Strike#2 (CHOOSE 2) を選択
+    adv2 = advisor.advise(_make_astro_msg([cards[0], cards[1]], ["choose"]))
+    assert adv2.best_command == "CHOOSE 2"
+
+    # 3枚選択完了後 (confirm 出現) -> CONFIRM を選択
+    adv3 = advisor.advise(_make_astro_msg([cards[0], cards[1], cards[2]], ["choose", "confirm"]))
+    assert adv3.best_command == "CONFIRM"

@@ -203,6 +203,8 @@ class CommAdvisor:
 
         # 2. 鍛冶・カード削除（GRID 画面）
         if raw_screen == "GRID" and lbl.startswith("Select Card:"):
+            if meta.get("already_selected", False):
+                return None
             sel_type = str(meta.get("select_type") or state.get("card_select", {}).get("select_type", ""))
             card_obj = meta.get("card_obj")
             if not isinstance(card_obj, dict):

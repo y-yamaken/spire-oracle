@@ -577,6 +577,18 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
 
         if screen_type == "GRID":
             grid_cards = screen_state_obj.get("cards") or []
+            selected_cards = screen_state_obj.get("selected_cards") or []
+            selected_uuids = {
+                str(sc.get("uuid"))
+                for sc in selected_cards
+                if isinstance(sc, dict) and sc.get("uuid")
+            }
+            num_cards = int(screen_state_obj.get("num_cards", 1))
+            has_astrolabe = any(r.get("canonical_name") == "Astrolabe" for r in relic_list)
+            has_upgraded_in_grid = any(
+                int(gc.get("upgrades", 0)) > 0 for gc in grid_cards if isinstance(gc, dict)
+            )
+
             if screen_state_obj.get("for_upgrade"):
                 sel_type = "UPGRADE"
             elif screen_state_obj.get("for_purge"):
@@ -586,13 +598,22 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
             elif combat:
                 # 戦闘中の GRID（Headbutt / Hologram / Exhume / Liquid Memories 等）は鍛冶ではなく戦闘用ピック
                 sel_type = "COMBAT_PICK"
+            elif (has_astrolabe and num_cards == 3) or has_upgraded_in_grid:
+                # アストロラーベ等は全フラグ False で開くため、強化済みカード混在やレリックから TRANSFORM と判定
+                sel_type = "TRANSFORM"
             else:
                 sel_type = "UPGRADE"
 
-            cs_cards = [_build_encoded_card_dict(gc) for gc in grid_cards]
+            cs_cards = []
+            for gc in grid_cards:
+                enc = _build_encoded_card_dict(gc)
+                gc_uuid = str(gc.get("uuid", "")) if isinstance(gc, dict) else ""
+                enc["already_selected"] = bool(gc_uuid and gc_uuid in selected_uuids)
+                cs_cards.append(enc)
             state["card_select"] = {
                 "select_type": sel_type,
-                "to_select_count": int(screen_state_obj.get("num_cards", 1)),
+                "to_select_count": num_cards,
+                "selected_count": len(selected_cards),
                 "confirm_up": bool(screen_state_obj.get("confirm_up", False)),
                 "cards": cs_cards,
             }
@@ -629,8 +650,14 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
                         }
                 elif screen_type == "GRID":
                     grid_cards = screen_state_obj.get("cards") or []
-                    if idx < len(grid_cards) and isinstance(grid_cards[idx], dict):
+                    cs_list = state.get("card_select", {}).get("cards") or []
+                    if idx < len(cs_list):
+                        meta["card_obj"] = cs_list[idx]
+                        meta["already_selected"] = bool(cs_list[idx].get("already_selected", False))
+                        meta["select_type"] = state.get("card_select", {}).get("select_type", "UPGRADE")
+                    elif idx < len(grid_cards) and isinstance(grid_cards[idx], dict):
                         meta["card_obj"] = _build_encoded_card_dict(grid_cards[idx])
+                        meta["already_selected"] = False
                         meta["select_type"] = state.get("card_select", {}).get("select_type", "UPGRADE")
                 elif screen_type == "SHOP_SCREEN":
                     low = ch_str.lower()
