@@ -16,6 +16,7 @@ from typing import Any
 from spire_ai import spire_core
 from spire_ai.bridge.comm_parser import (
     CommAction,
+    _build_encoded_card_dict,
     build_battle_snapshot,
     parse_comm_message,
     resolve_card_vocab_id,
@@ -90,6 +91,7 @@ class CommAdvisor:
         self._visited_shop_floor: int | None = None
         self._search_step_counter: int = 0
         self._match_last_picked_name: str | None = None
+        self._planned_combat_pick: tuple[int, int, str, bool] | None = None  # (floor, card_id, canon_name, upgraded)
         self.last_fallback_reason: str | None = None
 
     def advise(self, comm_msg: dict[str, Any]) -> OracleAdvice:
@@ -129,6 +131,9 @@ class CommAdvisor:
             candidates = self._rank_battle_actions(state, comm_actions, comm_msg)
         else:
             candidates = self._rank_macro_actions(state, comm_actions, base_pred)
+            # 非戦闘（戦闘外）に遷移したら戦闘内 GRID 計画をクリア
+            if str(state.get("raw_screen_type", "")).upper() != "GRID":
+                self._planned_combat_pick = None
 
         best = candidates[0] if candidates else None
         headline = (
@@ -494,17 +499,35 @@ class CommAdvisor:
                 delta_w = round(dw, 2)
                 score += dw * 4.0 + df * 3.0
                 reason = f"NN勝率 {dw:+.2f}% / 到達 {df:+.2f}F | {reason}"
+
+            # 戦闘中 GRID (Headbutt / Exhume / Liquid Memories 等) で直前 C++ 先読みの計画カードを最優先反映
+            if (
+                raw_screen == "GRID"
+                and self._planned_combat_pick is not None
+                and str(a.meta.get("select_type", "")) == "COMBAT_PICK"
+                and isinstance(a.meta.get("card_obj"), dict)
+            ):
+                p_floor, p_cid, p_name, p_upg = self._planned_combat_pick
+                cobj = a.meta["card_obj"]
+                if p_floor == floor_num and (
+                    int(cobj.get("id", -1)) == p_cid or str(cobj.get("name", "")) == p_name
+                ) and bool(cobj.get("upgraded", False)) == p_upg:
+                    score += 250.0
+                    reason = f"C++先読み計画通り {p_name}{'+' if p_upg else ''} を回収 | {reason}"
+
             scored.append((score, a, reason, delta_w))
 
         scored.sort(key=lambda x: x[0], reverse=True)
 
-        # スキップ・退店時のフロア記憶を更新
+        # スキップ・退店・戦闘中GRID確定時の記憶を更新
         if scored:
             top_act = scored[0][1]
             if raw_screen == "CARD_REWARD" and top_act.command == "SKIP":
                 self._skipped_card_reward_floor = floor_num
             elif raw_screen == "SHOP_SCREEN" and top_act.command in ("LEAVE", "CANCEL", "PROCEED"):
                 self._visited_shop_floor = floor_num
+            elif raw_screen == "GRID" and str(top_act.meta.get("select_type", "")) == "COMBAT_PICK":
+                self._planned_combat_pick = None
 
         return [
             AdviceCandidate(
@@ -619,7 +642,44 @@ class CommAdvisor:
             if len(mapped) >= 8:
                 break
 
+        if mapped:
+            self._capture_planned_combat_pick(state, comm_msg, mapped[0])
         return mapped if mapped else None
+
+    def _capture_planned_combat_pick(
+        self,
+        state: dict[str, Any],
+        comm_msg: dict[str, Any],
+        best_cand: AdviceCandidate,
+    ) -> None:
+        """C++ 先読みの 1 位読み筋 (PV) に HEADBUTT / EXHUME / LIQUID_MEMORIES 等の
+        直後カード選択が含まれる場合、その計画対象カードを記憶して実機 GRID 選択へ連携する。
+        """
+        self._planned_combat_pick = None
+        if len(best_cand.pv) < 2:
+            return
+        next_pv = best_cand.pv[1]
+        combat = (comm_msg.get("game_state") or {}).get("combat_state") or {}
+        pile: list[dict[str, Any]] | None = None
+
+        m_discard = re.search(r"(?:HEADBUTT|LIQUID_MEMORIES_POTION|HOLOGRAM)\s*\((\d+)\)", next_pv)
+        m_exhaust = re.search(r"EXHUME\s*\((\d+)\)", next_pv)
+        pick_idx: int | None = None
+        if m_discard:
+            pile = combat.get("discard_pile") or []
+            pick_idx = int(m_discard.group(1))
+        elif m_exhaust:
+            pile = combat.get("exhaust_pile") or []
+            pick_idx = int(m_exhaust.group(1))
+
+        if pile is not None and pick_idx is not None and 0 <= pick_idx < len(pile):
+            enc = _build_encoded_card_dict(pile[pick_idx])
+            self._planned_combat_pick = (
+                int(state.get("floor_num", 0)),
+                int(enc["id"]),
+                str(enc["name"]),
+                bool(enc["upgraded"]),
+            )
 
     def _rank_battle_fallback(
         self,

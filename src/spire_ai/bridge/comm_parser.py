@@ -418,8 +418,16 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
             cur_hp = int(m.get("current_hp", 0))
             alive = (not is_gone) and cur_hp > 0
             intent = str(m.get("intent", "NONE")).upper()
-            is_attacking = "ATTACK" in intent
-            dmg = int(m.get("move_adjusted_damage", 0)) if is_attacking else 0
+            raw_base_dmg = int(m.get("move_base_damage", -1))
+            raw_adj_dmg = int(m.get("move_adjusted_damage", -1))
+            # CommunicationMod は戦闘 1 ターン目直後に intent="DEBUG" で move_base_damage を送ることがある
+            is_attacking = ("ATTACK" in intent) or (
+                intent == "DEBUG" and (raw_base_dmg > 0 or raw_adj_dmg > 0)
+            )
+            if is_attacking:
+                dmg = raw_adj_dmg if raw_adj_dmg > 0 else max(0, raw_base_dmg)
+            else:
+                dmg = 0
             hits = max(1, int(m.get("move_hits", 1))) if is_attacking and dmg > 0 else 0
             if alive and not half_dead and is_attacking and dmg > 0:
                 total_incoming += dmg * hits
@@ -719,9 +727,23 @@ def build_battle_snapshot(msg: dict[str, Any]) -> dict[str, Any] | None:
         cur_hp = int(m.get("current_hp", 0))
         alive = (not is_gone) and cur_hp > 0
         intent = str(m.get("intent", "NONE")).upper()
-        is_attacking = "ATTACK" in intent
-        base_dmg = int(m.get("move_base_damage", m.get("move_adjusted_damage", 0))) if is_attacking else 0
+        raw_base_dmg = int(m.get("move_base_damage", -1))
+        raw_adj_dmg = int(m.get("move_adjusted_damage", -1))
+        # CommunicationMod は戦闘 1 ターン目直後に intent="DEBUG" で実ダメージ値を送ることがある
+        is_attacking = ("ATTACK" in intent) or (
+            intent == "DEBUG" and (raw_base_dmg > 0 or raw_adj_dmg > 0)
+        )
+        base_dmg = (raw_base_dmg if raw_base_dmg > 0 else max(0, raw_adj_dmg)) if is_attacking else 0
         hits = max(1, int(m.get("move_hits", 1))) if is_attacking and base_dmg > 0 else 1
+        powers_conv = _conv_powers(m.get("powers"))
+        snap_intent = intent
+        if intent == "DEBUG":
+            if is_attacking and base_dmg > 0:
+                snap_intent = "ATTACK"
+            elif mid == "Lagavulin" and any(pw["id"] == "Metallicize" for pw in powers_conv):
+                snap_intent = "SLEEP"
+            else:
+                snap_intent = "UNKNOWN"
         monsters.append(
             {
                 "id": mid,
@@ -733,8 +755,8 @@ def build_battle_snapshot(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "is_attacking": is_attacking and base_dmg > 0,
                 "move_base_damage": base_dmg,
                 "move_hits": hits,
-                "intent": intent,
-                "powers": _conv_powers(m.get("powers")),
+                "intent": snap_intent,
+                "powers": powers_conv,
             }
         )
 

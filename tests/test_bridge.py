@@ -1027,3 +1027,101 @@ def test_reptomancer_slime_split_and_match_and_keep() -> None:
     # 呪いペア (pain × 2) は絶対に踏まず未公開 card2 を選ぶ
     adv_m4 = advisor.advise(_mk_msg(["pain", "pain", "card2", "card3", "card4", "card5"]))
     assert adv_m4.best_command == "CHOOSE 2"
+
+
+def test_debug_intent_attack_and_headbutt_pv_coordination() -> None:
+    """1T目の intent='DEBUG' 攻撃見落とし修正と Headbutt PV -> GRID 連携の回帰テスト。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=1)
+
+    # 1. intent="DEBUG" でも move_base_damage=8, 7 が入っていれば攻撃として認識し、無防備ENDしないこと
+    debug_intent_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 1, "floor": 4, "ascension_level": 20,
+            "current_hp": 75, "max_hp": 75, "gold": 120,
+            "room_type": "MonsterRoom", "screen_type": "NONE",
+            "keys": {}, "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [
+                {"id": "LiquidMemories", "name": "記憶の液体", "can_use": True, "requires_target": False},
+            ],
+            "combat_state": {
+                "turn": 1,
+                "player": {"current_hp": 75, "max_hp": 75, "energy": 3, "block": 0, "powers": []},
+                "hand": [
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                ],
+                "draw_pile": [
+                    {"id": "Cleave", "name": "なぎ払い", "upgrades": 0, "cost": 1},
+                    {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1},
+                ],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "FuzzyLouseDefensive", "name": "寄生虫", "current_hp": 1, "max_hp": 1,
+                        "block": 0, "is_gone": False, "half_dead": False,
+                        "intent": "DEBUG", "move_base_damage": 8, "move_adjusted_damage": 8, "move_hits": 1,
+                        "powers": [{"id": "Curl Up", "amount": 10}],
+                    },
+                    {
+                        "id": "FuzzyLouseDefensive", "name": "寄生虫", "current_hp": 1, "max_hp": 1,
+                        "block": 0, "is_gone": False, "half_dead": False,
+                        "intent": "DEBUG", "move_base_damage": 7, "move_adjusted_damage": 7, "move_hits": 1,
+                        "powers": [{"id": "Curl Up", "amount": 9}],
+                    },
+                ],
+            },
+        },
+    }
+    parsed_s, _ = parse_comm_message(debug_intent_msg)
+    assert parsed_s["battle"]["total_incoming_damage"] == 15
+    adv_d = advisor.advise(debug_intent_msg)
+    assert adv_d.best_command != "END"
+
+    # 2. C++ PV に { HEADBUTT (0) } (discard_pile[0] = Defend_R) が入った直後の GRID で Defend を計画通り選ぶこと
+    from spire_ai.bridge.comm_advisor import AdviceCandidate
+    fake_msg = {
+        "game_state": {
+            "combat_state": {
+                "discard_pile": [
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "type": "SKILL", "rarity": "BASIC"},
+                    {"id": "Anger", "name": "怒り", "upgrades": 0, "type": "ATTACK", "rarity": "COMMON"},
+                ]
+            }
+        }
+    }
+    advisor._capture_planned_combat_pick(
+        {"floor_num": 10},
+        fake_msg,
+        AdviceCandidate(
+            rank=1, action_index=0, command="PLAY 1 0", label="Play Headbutt",
+            score=100.0, reason="test",
+            pv=["{ use card (0) (Headbutt,0,1,1) -> (0) LAGAVULIN }", "{ HEADBUTT (0)  }"],
+        ),
+    )
+    grid_msg = {
+        "in_game": True, "ready_for_command": True, "available_commands": ["choose"],
+        "game_state": {
+            "act": 1, "floor": 10, "ascension_level": 20, "current_hp": 50, "max_hp": 75, "gold": 100,
+            "room_type": "MonsterRoomElite", "screen_type": "GRID",
+            "choice_list": ["防御", "怒り"],
+            "screen_state": {
+                "for_upgrade": False, "for_purge": False, "for_transform": False,
+                "num_cards": 1, "confirm_up": False,
+                "cards": [
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "type": "SKILL", "rarity": "BASIC"},
+                    {"id": "Anger", "name": "怒り", "upgrades": 0, "type": "ATTACK", "rarity": "COMMON"},
+                ],
+            },
+            "combat_state": {"turn": 4, "player": {"current_hp": 50, "max_hp": 75, "energy": 1, "block": 6, "powers": []}, "hand": [], "monsters": []},
+            "keys": {}, "deck": [], "relics": [], "potions": [],
+        },
+    }
+    adv_grid = advisor.advise(grid_msg)
+    assert adv_grid.best_command == "CHOOSE 0"  # Anger ではなく計画通り Defend を回収
+    assert "C++先読み計画通り" in adv_grid.candidates[0].reason
