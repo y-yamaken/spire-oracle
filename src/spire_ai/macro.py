@@ -679,26 +679,389 @@ class MacroStrategy:
         return self._finalize(scored)
 
     def _decide_event(self, state: dict[str, Any], actions: list[LegalAction]) -> MacroDecision:
-        # Floor 0 (ネオー) や通常イベントは安全かつメリットを取りやすい先頭〜中盤選択肢を評価
+        """ネオー（Floor 0）および全 `?` イベントの構造化デルタに基づく汎用経済・リスク評価。
+
+        個別イベント名のハードコード分岐ではなく、各選択肢の確定・期待デルタ（HP/MaxHP/Gold/呪い/
+        削除/強化/レリック/報酬/戦闘リスク/ボス直行/反復自傷）を統一指標でスコアリングし、
+        NN Afterstate 評価と協調させる。
+        """
+        act = max(1, int(state.get("act", 1)))
         floor_num = int(state.get("floor_num", 0))
         hp = int(state.get("cur_hp", 1))
         max_hp = max(1, int(state.get("max_hp", 1)))
+        gold = int(state.get("gold", 0))
         hp_ratio = hp / max_hp
+        deck: list[dict[str, Any]] = state.get("deck", [])
+        relics: list[dict[str, Any]] = state.get("relics", [])
+        potions: list[dict[str, Any]] = state.get("potions", [])
+        potion_cap = max(1, int(state.get("potion_capacity", 3)))
+        keys = state.get("keys", {})
 
+        # Omamori 残りチャージ数・主要レリック所持確認
+        omamori_charges = 0
+        has_sozu = False
+        has_ectoplasm = False
+        has_periapt = False
+        for r in relics:
+            rn = str(r.get("name", "")).lower().replace("'", "")
+            cn = str(r.get("canonical_name", "")).lower().replace("'", "")
+            if "omamori" in rn or "omamori" in cn or "お守り" in rn:
+                omamori_charges = max(omamori_charges, int(r.get("data", 0)))
+            if "sozu" in rn or "sozu" in cn or "ししおどし" in rn:
+                has_sozu = True
+            if "ectoplasm" in rn or "ectoplasm" in cn or "エクトプラズム" in rn:
+                has_ectoplasm = True
+            if "darkstone periapt" in rn or "darkstone" in cn:
+                has_periapt = True
+
+        curses_set = {
+            "Ascender's Bane", "Clumsy", "Curse of the Bell", "Decay", "Doubt",
+            "Injury", "Necronomicurse", "Normality", "Pain", "Parasite",
+            "Pride", "Regret", "Shame", "Writhe",
+        }
+        unremovable_curses = {"Ascender's Bane", "Curse of the Bell", "Necronomicurse"}
+
+        removable_curse_count = sum(
+            1 for c in deck
+            if str(c.get("name", "")) not in unremovable_curses
+            and (str(c.get("name", "")) in curses_set or int(c.get("type", 0)) == 3)
+        )
+        unupgraded_strikes = sum(
+            1 for c in deck
+            if _clean_card_name(str(c.get("name", ""))) == "Strike" and not c.get("upgraded", False)
+        )
+        unupgraded_defends = sum(
+            1 for c in deck
+            if _clean_card_name(str(c.get("name", ""))) == "Defend" and not c.get("upgraded", False)
+        )
+        total_strikes = sum(1 for c in deck if _clean_card_name(str(c.get("name", ""))) == "Strike")
+
+        best_upgrade_gain = 0.0
+        best_dup_score = 0.0
+        for c in deck:
+            cname = _clean_card_name(str(c.get("name", "")))
+            if cname in curses_set or int(c.get("type", 0)) in (3, 4):
+                continue
+            csc = float(CARD_BASE_SCORE.get(cname, 50.0)) + (8.0 if c.get("upgraded", False) else 0.0)
+            best_dup_score = max(best_dup_score, csc)
+            if not c.get("upgraded", False):
+                up_p = float(UPGRADE_PRIORITY.get(cname, CARD_BASE_SCORE.get(cname, 45.0)))
+                best_upgrade_gain = max(best_upgrade_gain, up_p)
+
+        # C++ 構造化 options のインデックスマップ（無ければ実機テキストパーサーへフォールバック）
+        ev_info = state.get("event", {}) if isinstance(state.get("event"), dict) else {}
+        ev_key = str(ev_info.get("event_key") or state.get("event_id") or "")
+        opt_by_action: dict[int, dict[str, Any]] = {}
+        opt_by_optidx: dict[int, dict[str, Any]] = {}
+        for opt in ev_info.get("options") or []:
+            if isinstance(opt, dict):
+                if "action_index" in opt:
+                    opt_by_action[int(opt["action_index"])] = opt
+                if "option_idx" in opt:
+                    opt_by_optidx[int(opt["option_idx"])] = opt
+
+        parse_fn = None
+        if not opt_by_action and not opt_by_optidx:
+            from spire_ai.afterstate import parse_real_event_option_spec
+            parse_fn = parse_real_event_option_spec
+
+        hp_unit = 1.05 + 1.85 * (1.0 - hp_ratio)
         scored: list[MacroCandidate] = []
-        for i, a in enumerate(actions):
-            if floor_num == 0:
-                # ネオーボーナス：基本的にデメリットなしの 0/1 番目を安定優先
-                score = 80.0 - i * 5.0
-                reason = "ネオーボーナス安定選択"
-            else:
-                # HP が低い時は末尾の「立ち去る/安全択」寄りをやや優遇
-                if hp_ratio < 0.45 and i == len(actions) - 1:
-                    score = 75.0
-                    reason = "低HPのため安全寄りのイベント選択肢"
+
+        for a in actions:
+            idx1 = int(a.bits & 0xFF)
+            opt = opt_by_action.get(a.index) or opt_by_optidx.get(idx1)
+            if opt is None and parse_fn is not None:
+                raw_txt = a.label.split(":", 1)[1].strip() if ":" in a.label else a.label
+                opt = parse_fn(state, idx1, raw_txt)
+
+            if opt is None:
+                fallback_sc = 50.0 - a.index * 2.0
+                scored.append(MacroCandidate(a.index, a.label, fallback_sc, "イベント標準選択"))
+                continue
+
+            score = 50.0  # 基準点: 何も起きない Leave = 50.0
+            notes: list[str] = []
+
+            hp_delta = int(opt.get("hp_delta", 0))
+            max_hp_delta = int(opt.get("max_hp_delta", 0))
+            gold_delta = int(opt.get("gold_delta", 0))
+            new_max_hp = max(1, max_hp + max_hp_delta)
+            new_hp = min(new_max_hp, hp + hp_delta)
+
+            # 1. 致死・反復イベントの過剰自傷ガード
+            if new_hp <= 0:
+                scored.append(MacroCandidate(a.index, a.label, -500.0, "致死HPコストを回避"))
+                continue
+
+            is_repeatable = bool(opt.get("is_repeatable", False))
+            if is_repeatable and hp_delta < 0:
+                # Knowing Skull 等は退出時にも -6 HP 必要なため、安全マージンを割る連打を禁止
+                leave_reserve = 6 if "skull" in ev_key.lower() else 0
+                safe_floor_hp = max(28, int(max_hp * 0.46))
+                if new_hp - leave_reserve < safe_floor_hp or abs(hp_delta) >= 9:
+                    scored.append(MacroCandidate(a.index, a.label, 22.0, "反復自傷の安全上限に到達（退出優先）"))
+                    continue
+
+            # 2. ボス直行ポータルの鍵未回収・未育成ガード
+            if bool(opt.get("is_portal_to_boss", False)):
+                all_keys = bool(keys.get("red") and keys.get("green") and keys.get("blue"))
+                if self.target_heart and not all_keys:
+                    scored.append(MacroCandidate(a.index, a.label, -200.0, "鍵未回収のためボス直行ワープを回避"))
+                    continue
+                if floor_num < 44 or hp_ratio >= 0.45:
+                    scored.append(MacroCandidate(a.index, a.label, 30.0, "残フロアでの育成・報酬回収を優先"))
+                    continue
+
+            # 3. HP / MaxHP / Gold の経済価値
+            if hp_delta != 0:
+                score += hp_delta * hp_unit
+                if hp_delta < 0 and new_hp < 26:
+                    score -= (26 - new_hp) * 1.65
+                notes.append(f"HP{hp_delta:+d}")
+
+            if max_hp_delta != 0:
+                m_weight = 1.30 if act <= 2 else 0.95
+                # HP と二重計上になりすぎないよう純粋上限価値を加算
+                pure_max_gain = max_hp_delta - (hp_delta if hp_delta > 0 and max_hp_delta > 0 else 0)
+                score += max_hp_delta * 0.65 + pure_max_gain * m_weight * 0.5
+                notes.append(f"MaxHP{max_hp_delta:+d}")
+
+            if gold_delta != 0:
+                eff_gold = 0 if (gold_delta > 0 and has_ectoplasm) else gold_delta
+                g_unit = 0.18 if eff_gold > 0 else (0.20 if gold + eff_gold < 80 else 0.17)
+                score += eff_gold * g_unit
+                notes.append(f"Gold{eff_gold:+d}")
+
+            # 4. カード削除・強化・全初期カード強化・複製・変化
+            if bool(opt.get("remove_all_curses", False)):
+                if removable_curse_count > 0:
+                    score += removable_curse_count * 30.0
+                    notes.append(f"全呪い除去({removable_curse_count}枚)")
                 else:
-                    score = 70.0 - i * 3.0
-                    reason = "イベント標準選択"
-            scored.append(MacroCandidate(a.index, a.label, score, reason))
+                    score -= 1.0
+
+            rm_count = int(opt.get("remove_count", 0))
+            if rm_count > 0:
+                if removable_curse_count > 0:
+                    rm_val = 28.0 + (rm_count - 1) * 15.0
+                elif unupgraded_strikes > 0:
+                    rm_val = 15.5 * rm_count
+                else:
+                    rm_val = 11.5 * rm_count
+                score += rm_val
+                notes.append(f"削除x{rm_count}")
+
+            rm_deck_idx = int(opt.get("remove_deck_idx", -1))
+            if 0 <= rm_deck_idx < len(deck):
+                lost_c = deck[rm_deck_idx]
+                lost_name = _clean_card_name(str(lost_c.get("name", "")))
+                if lost_name in curses_set:
+                    score += 24.0
+                elif lost_name in ("Strike", "Defend"):
+                    score -= 5.0 if lost_c.get("upgraded", False) else 1.5
+                else:
+                    lost_sc = float(CARD_BASE_SCORE.get(lost_name, 58.0)) + (10.0 if lost_c.get("upgraded", False) else 0.0)
+                    score -= max(6.0, (lost_sc - 42.0) * 0.85)
+                notes.append(f"喪失:{lost_name}")
+
+            if bool(opt.get("upgrade_all_starters", False)):
+                starter_cnt = unupgraded_strikes + unupgraded_defends
+                score += starter_cnt * 5.6
+                notes.append(f"初期札全強化({starter_cnt}枚)")
+
+            if bool(opt.get("upgrade_all_cards", False)):
+                unup_cnt = sum(
+                    1 for c in deck
+                    if not c.get("upgraded", False)
+                    and _clean_card_name(str(c.get("name", ""))) not in curses_set
+                    and int(c.get("type", 0)) not in (3, 4)
+                )
+                score += min(42.0, unup_cnt * 3.2)
+                notes.append(f"全札強化({unup_cnt}枚)")
+
+            up_count = int(opt.get("upgrade_count", 0))
+            if up_count > 0:
+                is_rand_up = bool(opt.get("upgrade_random", False))
+                per_up = 9.5 if is_rand_up else max(11.0, (best_upgrade_gain - 45.0) * 0.34)
+                score += per_up * up_count
+                notes.append(f"{'ランダム' if is_rand_up else ''}強化x{up_count}")
+
+            dup_count = int(opt.get("duplicate_count", 0))
+            if dup_count > 0:
+                if best_dup_score >= 76.0:
+                    score += (best_dup_score - 60.0) * 0.85 * dup_count
+                    notes.append("主力カード複製")
+                else:
+                    score -= 3.0
+
+            tr_count = int(opt.get("transform_count", 0))
+            if tr_count > 0:
+                fodder = removable_curse_count + unupgraded_strikes + unupgraded_defends
+                per_tr = 12.5 if fodder >= tr_count else 6.0
+                score += per_tr * tr_count
+                notes.append(f"変化x{tr_count}")
+
+            # 5. 確定カード・呪い獲得
+            rem_omamori = omamori_charges
+            add_cards = opt.get("add_cards") or []
+            if bool(opt.get("remove_all_strikes", False)) and any(str(c.get("name", "")) == "Bite" for c in add_cards):
+                # Vampires: 残っている未強化 Strike が多い・低HPほどプラス、Strike削除済みデッキでは肥大回避
+                bite_net = total_strikes * 4.8 - 10.0 + (1.0 - hp_ratio) * 10.0
+                score += bite_net
+                notes.append(f"Vampires(Strike{total_strikes}→Bite5)")
+            else:
+                for c in add_cards:
+                    cname = _clean_card_name(str(c.get("name", "")))
+                    is_curse = cname in curses_set or int(c.get("type", 0)) == 3
+                    if is_curse:
+                        if rem_omamori > 0:
+                            rem_omamori -= 1
+                            notes.append(f"Omamoriで{cname}無効!")
+                        else:
+                            if cname == "Normality":
+                                c_pen = 55.0
+                            elif cname in ("Pain", "Regret", "Writhe"):
+                                c_pen = 34.0
+                            else:
+                                c_pen = 26.0
+                            if has_periapt:
+                                c_pen -= 7.0
+                            score -= c_pen
+                            notes.append(f"呪い:{cname}")
+                    elif cname == "Apparition":
+                        score += 15.5
+                    elif cname == "Ritual Dagger":
+                        score += 18.0 if act <= 2 else 11.0
+                    elif cname == "J.A.X.":
+                        score += 6.0
+                    elif cname == "Madness":
+                        score += 5.5
+                    else:
+                        csc, _ = score_card_for_deck(cname, bool(c.get("upgraded", False)), state)
+                        score += max(-8.0, (csc - 52.0) * 0.55)
+
+            rand_curse_p = float(opt.get("random_curse_prob", 0.0))
+            if rand_curse_p > 0.0:
+                if rem_omamori > 0:
+                    notes.append("Omamoriで呪い無効!")
+                else:
+                    score -= 29.0 * rand_curse_p
+                    notes.append(f"呪いリスク{int(rand_curse_p * 100)}%")
+
+            # 6. レリック獲得・喪失
+            lose_rid = int(opt.get("lose_relic_id", -1))
+            if lose_rid >= 0:
+                lost_rname = ""
+                lost_rdata = 0
+                for r in relics:
+                    if int(r.get("id", -2)) == lose_rid:
+                        lost_rname = str(r.get("name", ""))
+                        lost_rdata = int(r.get("data", 0))
+                        break
+                lr_low = lost_rname.lower()
+                if "burning blood" in lr_low:
+                    score -= 26.0
+                elif "blood vial" in lr_low:
+                    score -= 7.0
+                elif "golden idol" in lr_low:
+                    score -= 10.0
+                elif ("neow" in lr_low or "omamori" in lr_low or "matryoshka" in lr_low or "maw bank" in lr_low) and lost_rdata == 0:
+                    score -= 1.0  # 使い切ったレリックの交換は実質タダ
+                elif any(k in lr_low for k in ("pyramid", "snecko", "collar", "dripper", "hammer", "lantern", "ashes", "egg", "bag", "horn")):
+                    score -= 36.0
+                else:
+                    score -= 13.0
+
+            if int(opt.get("lose_potion_slot", -1)) >= 0:
+                score -= 9.5
+
+            add_rel = opt.get("add_relic")
+            if isinstance(add_rel, dict):
+                ar_name = str(add_rel.get("name", "")).lower()
+                if "mark of the bloom" in ar_name:
+                    score -= 58.0 if (floor_num < 46 or hp_ratio < 0.80) else 32.0
+                    notes.append("回復永久封印")
+                elif "bloody idol" in ar_name:
+                    score += 27.0
+                elif "warped tongs" in ar_name:
+                    score += 26.0
+                elif "mutagenic" in ar_name:
+                    score += 21.0
+                elif "golden idol" in ar_name:
+                    score += 19.0
+                elif "neows lament" in ar_name or "neow's lament" in ar_name:
+                    score += 17.5
+                elif "red mask" in ar_name or "odd mushroom" in ar_name:
+                    score += 16.5
+                elif "nloth" in ar_name:
+                    score += 15.5
+                else:
+                    score += 18.0
+                notes.append(f"+{add_rel.get('name')}")
+
+            r_prob = float(opt.get("random_relic_prob", 0.0))
+            if r_prob > 0.0:
+                tier = str(opt.get("random_relic_tier", "ANY")).upper()
+                tier_val = {
+                    "RARE": 27.5,
+                    "BOOK": 28.0,
+                    "BOSS": 24.0,
+                    "COMMON": 19.0,
+                    "ANY": 20.0,
+                    "FACE": 6.0,
+                }.get(tier, 19.5)
+                score += r_prob * tier_val
+                notes.append(f"Relic({tier} {int(r_prob * 100)}%)")
+
+            # 7. カード報酬・ポーション報酬
+            c_rew = int(opt.get("card_reward_count", 0))
+            if c_rew > 0:
+                deck_sat = 0.65 if len(deck) >= 32 else 1.0
+                if bool(opt.get("card_reward_rare", False)):
+                    per_cr = 23.0 if bool(opt.get("card_reward_colorless", False)) else 21.5
+                elif bool(opt.get("card_reward_colorless", False)):
+                    per_cr = 12.0
+                else:
+                    per_cr = 13.0
+                score += c_rew * per_cr * deck_sat
+                notes.append(f"カード報酬x{c_rew}")
+
+            p_rew = int(opt.get("potion_reward_count", 0))
+            if p_rew > 0 and not has_sozu:
+                empty_slots = max(0, potion_cap - len(potions))
+                eff_pots = min(p_rew, empty_slots) + max(0, p_rew - empty_slots) * 0.25
+                score += eff_pots * 8.0
+                notes.append(f"ポーションx{p_rew}")
+
+            # 8. イベント戦闘突入の勝算・被ダメ見積もり
+            if bool(opt.get("starts_combat", False)):
+                risk = str(opt.get("combat_risk", "NORMAL")).upper()
+                if risk == "BOSS" and act == 3:
+                    # Mindbloom [I am War]: Act 3 デッキで Act 1 ボスを倒すボーナスマス
+                    combat_cost = 6.5 if hp >= 30 else 32.0
+                elif risk == "ELITE":
+                    # Mysterious Sphere / Colosseum R2 / Dead Adventurer
+                    if act == 1:
+                        combat_cost = 30.0 if hp < 48 else 19.0
+                    else:
+                        combat_cost = 36.0 if hp_ratio < 0.62 else 18.0
+                else:
+                    # Masked Bandits / Mushrooms / Colosseum R1
+                    combat_cost = 8.5 if (hp >= 34 or hp_ratio >= 0.45) else 28.0
+                score -= combat_cost
+                notes.append(f"戦闘({risk})")
+
+            if bool(opt.get("is_leave", False)) and not notes:
+                notes.append("安全に立ち去る")
+
+            scored.append(
+                MacroCandidate(
+                    a.index,
+                    a.label,
+                    score,
+                    " / ".join(notes) if notes else "イベント効果評価",
+                )
+            )
 
         return self._finalize(scored)

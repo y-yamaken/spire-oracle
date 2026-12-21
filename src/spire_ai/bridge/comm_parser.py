@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import re
 from typing import Any
 
 from spire_ai import spire_core
@@ -394,6 +395,7 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
             {
                 "choice_index": opt.get("choice_index"),
                 "disabled": bool(opt.get("disabled", False)),
+                "text": str(opt.get("text", opt.get("label", ""))),
             }
             for opt in (screen_state_obj.get("options") or [])
             if isinstance(opt, dict)
@@ -665,7 +667,38 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
                 ch_str = str(ch)
                 label = _format_non_combat_choice(screen_type, screen_state_obj, idx, ch_str)
                 meta: dict[str, Any] = {"choice_index": idx, "raw_choice": ch_str}
-                if screen_type == "MAP":
+                if screen_type == "EVENT":
+                    raw_opts = [
+                        o for o in (screen_state_obj.get("options") or [])
+                        if isinstance(o, dict) and not bool(o.get("disabled", False))
+                    ]
+                    matched_opt = None
+                    for o in raw_opts:
+                        if o.get("choice_index") == idx:
+                            matched_opt = o
+                            break
+                    if matched_opt is None and idx < len(raw_opts):
+                        matched_opt = raw_opts[idx]
+                    opt_text = str(matched_opt.get("text", "")).strip() if matched_opt else ""
+                    # Slay the Spire の色タグ (#g, #r, #y, #b, #p) を除去して可読＆パース容易にする
+                    clean_opt_text = re.sub(r"#[grybp]", "", opt_text).strip()
+                    combined_txt = f"{ch_str} {clean_opt_text}".strip() if clean_opt_text else ch_str
+                    if clean_opt_text and clean_opt_text.lower() != ch_str.lower():
+                        label = f"Event Option #{idx}: {clean_opt_text}"
+                    from spire_ai.afterstate import parse_real_event_option_spec
+                    ev_spec = parse_real_event_option_spec(state, idx, combined_txt)
+                    ev_spec["action_index"] = len(actions)
+                    meta["event_spec"] = ev_spec
+                    ev_dict = state.setdefault(
+                        "event",
+                        {
+                            "event_key": str(screen_state_obj.get("event_id", "")),
+                            "event_name": str(screen_state_obj.get("event_name", screen_state_obj.get("event_id", ""))),
+                            "options": [],
+                        },
+                    )
+                    ev_dict["options"].append(ev_spec)
+                elif screen_type == "MAP":
                     nx, ny, room = _extract_map_next_x(screen_state_obj, idx, ch_str)
                     meta["next_x"] = nx
                     meta["next_y"] = ny

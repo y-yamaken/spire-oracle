@@ -32,6 +32,9 @@ def curriculum_schedule(iteration: int, mode: str) -> tuple[int, ...]:
     """世代に応じた難易度カリキュラムを返す。"""
     if mode == "a20h":
         return (20,)
+    if mode == "a20h_focus":
+        # A0/A10/A15 の勝利アンカーを保ちつつ半分以上を A20H に集中投下する後半戦用カリキュラム
+        return (0, 10, 15, 20, 20, 20) if iteration <= 3 else (10, 15, 20, 20, 20, 20)
     if mode == "mixed":
         return (0, 5, 10, 15, 20)
     # progressive（デフォルト）：序盤で A0 の勝利パターンを覚えつつ段階的に A20H 比重を引き上げる
@@ -137,7 +140,8 @@ def main() -> None:
     parser.add_argument("--runs-per-iter", type=int, default=72, help="1 世代あたりの自己対戦ラン数")
     parser.add_argument("--workers", type=int, default=12, help="自己対戦・評価の並列スレッド数")
     parser.add_argument("--arena-runs", type=int, default=8, help="アリーナ検証ラン数（A0/A20H 各 N ラン）")
-    parser.add_argument("--curriculum", type=str, default="progressive", choices=["progressive", "mixed", "a20h"])
+    parser.add_argument("--curriculum", type=str, default="progressive", choices=["progressive", "mixed", "a20h", "a20h_focus"])
+    parser.add_argument("--seed-offset", type=int, default=0, help="自己対戦シードのオフセット（分散収集時の重複防止）")
     parser.add_argument("--nn-weight", type=float, default=0.65, help="NN マクロ重み（アニーリング無効時の基準値）")
     parser.add_argument("--anneal-nn-weight", action="store_true", help="世代進行に応じて補助輪を外しNN重みを段階的に引き上げる")
     parser.add_argument("--min-nn-weight", type=float, default=0.55, help="アニーリング初期世代のNNマクロ重み")
@@ -187,7 +191,7 @@ def main() -> None:
             print(f"=== 再開モード: 世代 {start_iter} から続行 (現在ベスト score={best_arena_score:.2f}) ===")
     elif not args.fresh:
         # 初期データ・初期モデルがあれば取り込む
-        if not buffer.list_shards() and Path(args.init_npz).exists():
+        if not buffer.list_shards() and args.init_npz and Path(args.init_npz).is_file():
             buffer.import_external_npz(args.init_npz, iteration=0)
             print(f"[Init] 既存データセットを取り込みました: {args.init_npz}")
         if not best_ckpt.exists() and Path(args.init_ckpt).exists():
@@ -244,7 +248,7 @@ def main() -> None:
         evaluator = _open_evaluator(best_ckpt, args.eval_device) if use_best_for_sp else None
         sp_cfg = SelfPlayConfig(
             num_runs=args.runs_per_iter,
-            start_seed=10_000 + it * 10_000,
+            start_seed=args.seed_offset + 10_000 + it * 10_000,
             workers=args.workers,
             ascension_schedule=schedule,
             nn_macro_weight=cur_nn_weight if evaluator is not None else 0.0,

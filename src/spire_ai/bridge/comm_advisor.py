@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from spire_ai import spire_core
+from spire_ai.afterstate import apply_event_option_afterstate, parse_real_event_option_spec
 from spire_ai.bridge.comm_parser import (
     CommAction,
     _build_encoded_card_dict,
@@ -330,7 +331,18 @@ class CommAdvisor:
                 return state
             return None
 
-        # 6. マップ画面（nn_map_scale > 0 かつ StateEncoder v3 が有効な場合のみ決定論的 Afterstate を生成）
+        # 6. ネオー＆イベント画面（決定論的選択肢の Afterstate 構築）
+        if raw_screen == "EVENT":
+            ev_spec = meta.get("event_spec")
+            if not isinstance(ev_spec, dict):
+                ev_spec = parse_real_event_option_spec(
+                    state,
+                    int(meta.get("choice_index", action.index)),
+                    str(meta.get("raw_choice", lbl)),
+                )
+            return apply_event_option_afterstate(state, ev_spec)
+
+        # 7. マップ画面（nn_map_scale > 0 かつ StateEncoder v3 が有効な場合のみ決定論的 Afterstate を生成）
         if raw_screen == "MAP":
             if self.nn_map_scale <= 0.0:
                 return None

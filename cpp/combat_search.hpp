@@ -177,6 +177,106 @@ inline bool isAttackDominatedByFlex(const BattleContext &bc, const search::Actio
     return true;
 }
 
+// EXHAUST_MANY（Elixir Potion / Purity）および GAMBLE（Gambler's Brew 等）の意味のある手札ビットマスク候補を列挙する
+// sts_lightspeed 本家は 0（空選択＝ポーション無駄消費）しか返さないため、ここで実用候補を展開する
+inline std::vector<search::Action> enumerateMultiCardSelectActions(const BattleContext &bc) {
+    std::vector<search::Action> out;
+    const int n = std::min(10, static_cast<int>(bc.cards.cardsInHand));
+    if (n <= 0) {
+        out.emplace_back(search::ActionType::MULTI_CARD_SELECT, 0);
+        return out;
+    }
+
+    const auto task = bc.cardSelectInfo.cardSelectTask;
+    const int maxPick = (task == CardSelectTask::EXHAUST_MANY)
+        ? std::min(n, std::max(0, static_cast<int>(bc.cardSelectInfo.pickCount)))
+        : n;
+    if (maxPick <= 0) {
+        out.emplace_back(search::ActionType::MULTI_CARD_SELECT, 0);
+        return out;
+    }
+
+    auto trimMask = [&](int mask) -> int {
+        int res = 0;
+        int cnt = 0;
+        for (int b = 0; b < n && cnt < maxPick; ++b) {
+            if (mask & (1 << b)) {
+                res |= (1 << b);
+                ++cnt;
+            }
+        }
+        return res;
+    };
+
+    auto addUniqueMask = [&](int rawMask) {
+        const int mask = trimMask(rawMask);
+        if (mask <= 0) return;
+        const search::Action act(search::ActionType::MULTI_CARD_SELECT, mask);
+        if (!act.isValidAction(bc)) return;
+        for (const auto &existing : out) {
+            if (existing.bits == act.bits) return;
+        }
+        out.push_back(act);
+    };
+    int nonEtherealJunkMask = 0;
+    int allJunkMask = 0;
+    int starterMask = 0;
+    int unplayableMask = 0;
+
+    for (int i = 0; i < n; ++i) {
+        const auto &c = bc.cards.hand[i];
+        const auto ctype = c.getType();
+        const bool isJunk = (ctype == CardType::STATUS || ctype == CardType::CURSE);
+        if (isJunk) {
+            allJunkMask |= (1 << i);
+            if (c.id != CardId::DAZED && c.id != CardId::VOID &&
+                c.id != CardId::ASCENDERS_BANE && c.id != CardId::CLUMSY) {
+                nonEtherealJunkMask |= (1 << i);
+            }
+        }
+        if (isStarterStrikeOrDefend(c.id) && !c.isUpgraded()) {
+            starterMask |= (1 << i);
+        }
+        if (!c.canUseOnAnyTarget(bc)) {
+            unplayableMask |= (1 << i);
+        }
+    }
+
+    const int allHandMask = (1 << n) - 1;
+    if (task == CardSelectTask::EXHAUST_MANY) {
+        addUniqueMask(nonEtherealJunkMask);
+        addUniqueMask(allJunkMask);
+        addUniqueMask(nonEtherealJunkMask | starterMask);
+        if (bc.player.hasStatus<PlayerStatus::FEEL_NO_PAIN>() ||
+            bc.player.hasStatus<PlayerStatus::DARK_EMBRACE>() ||
+            bc.player.hasRelic<RelicId::CHARONS_ASHES>() ||
+            bc.player.hasRelic<RelicId::DEAD_BRANCH>()) {
+            addUniqueMask(allHandMask);
+        }
+        for (int i = 0; i < n; ++i) {
+            if (i > 0 && bc.cards.hand[i].id == bc.cards.hand[i - 1].id &&
+                bc.cards.hand[i].getUpgradeCount() == bc.cards.hand[i - 1].getUpgradeCount()) {
+                continue;
+            }
+            addUniqueMask(1 << i);
+        }
+    } else if (task == CardSelectTask::GAMBLE) {
+        addUniqueMask(allHandMask);
+        addUniqueMask(allJunkMask | unplayableMask);
+        addUniqueMask(allJunkMask | unplayableMask | starterMask);
+        for (int i = 0; i < n; ++i) {
+            if ((allJunkMask | unplayableMask | starterMask) & (1 << i)) {
+                addUniqueMask(1 << i);
+            }
+        }
+    }
+
+    if (out.empty()) {
+        out.emplace_back(search::ActionType::MULTI_CARD_SELECT, 0);
+    }
+    return out;
+}
+
 // 戦闘中の全合法手を列挙する（同一カード手札の重複は枝刈り）
 inline std::vector<search::Action> enumerateBattleActions(const BattleContext &bc) {
     std::vector<search::Action> actions;
@@ -185,6 +285,10 @@ inline std::vector<search::Action> enumerateBattleActions(const BattleContext &b
     }
 
     if (bc.inputState == InputState::CARD_SELECT) {
+        if (bc.cardSelectInfo.cardSelectTask == CardSelectTask::EXHAUST_MANY ||
+            bc.cardSelectInfo.cardSelectTask == CardSelectTask::GAMBLE) {
+            return enumerateMultiCardSelectActions(bc);
+        }
         return search::Action::enumerateCardSelectActions(bc);
     }
 
@@ -198,6 +302,11 @@ inline std::vector<search::Action> enumerateBattleActions(const BattleContext &b
         for (int handIdx = 0; handIdx < bc.cards.cardsInHand; ++handIdx) {
             const auto &c = bc.cards.hand[handIdx];
             if (!c.canUseOnAnyTarget(bc)) {
+                continue;
+            }
+            // エナジー 0 かつ Chemical X 非所持時の X コストカード 0 回空撃ち（RNG サーフィンノイズ）を除外
+            if (c.cost == -1 && bc.player.energy == 0 && !c.freeToPlayOnce &&
+                !bc.player.hasRelic<RelicId::CHEMICAL_X>()) {
                 continue;
             }
 
@@ -520,9 +629,85 @@ inline double evaluateBattleState(
         if (m.platedArmor > 0) {
             enemyThreat += m.platedArmor * 2.0;
         }
+        if (m.hasStatus<MonsterStatus::STASIS>()) {
+            // 主力カードを拘束しているミニオン（Bronze Orb 等）は撃破して奪還する価値を加味
+            enemyThreat += 35.0;
+        }
     }
     score -= enemyThreat;
     score -= aliveMonsters * 24.0;
+
+    // 2b. 状態異常・呪いによる手札詰まり（特に Runic Pyramid 所持時）および将来ドロー汚染ペナルティ
+    const bool hasPyramid = bc.player.hasRelic<RelicId::RUNIC_PYRAMID>();
+    const bool hasMedKit = bc.player.hasRelic<RelicId::MEDICAL_KIT>();
+    const bool hasBlueCandle = bc.player.hasRelic<RelicId::BLUE_CANDLE>();
+    const int evolveAmt = bc.player.getStatus<PlayerStatus::EVOLVE>();
+    const int fireBreathAmt = bc.player.getStatus<PlayerStatus::FIRE_BREATHING>();
+    const double statusSynergyRelief = evolveAmt * 2.2 + fireBreathAmt * 0.25;
+
+    for (int i = 0; i < bc.cards.cardsInHand; ++i) {
+        const auto &c = bc.cards.hand[i];
+        const auto ctype = c.getType();
+        if (ctype == CardType::STATUS) {
+            if (c.id == CardId::WOUND) {
+                if (!hasMedKit) {
+                    const double clog = hasPyramid
+                        ? (bc.cards.cardsInHand >= 7 ? 22.0 : 16.0)
+                        : std::max(0.5, 2.5 - statusSynergyRelief);
+                    score -= clog;
+                }
+            } else if (c.id == CardId::BURN) {
+                if (midTurn) {
+                    // ターン途中の手札 Burn は廃棄できなければターン終了時に 2/4 ダメージ＋デッキ汚染
+                    score -= (c.isUpgraded() ? 16.0 : 9.0);
+                } else {
+                    score -= std::max(0.5, (c.isUpgraded() ? 5.0 : 3.2) - statusSynergyRelief);
+                }
+            } else if (c.id == CardId::SLIMED) {
+                score -= hasPyramid ? 7.5 : std::max(0.4, 2.0 - statusSynergyRelief);
+            } else if (c.id == CardId::VOID) {
+                score -= std::max(0.5, 3.5 - statusSynergyRelief);
+            } else if (c.id == CardId::DAZED) {
+                score -= std::max(0.2, 1.0 - statusSynergyRelief);
+            }
+        } else if (ctype == CardType::CURSE) {
+            const bool isEtherealCurse = (c.id == CardId::ASCENDERS_BANE || c.id == CardId::CLUMSY);
+            if (!isEtherealCurse && !hasBlueCandle) {
+                const bool harmfulInHand = (
+                    c.id == CardId::PAIN || c.id == CardId::REGRET ||
+                    c.id == CardId::DOUBT || c.id == CardId::SHAME || c.id == CardId::NORMALITY
+                );
+                if (hasPyramid) {
+                    score -= harmfulInHand ? 24.0 : 17.0;
+                } else {
+                    score -= harmfulInHand ? 4.5 : 2.5;
+                }
+            }
+        }
+    }
+
+    auto scorePilePollution = [&](const std::vector<CardInstance> &pile) {
+        double pen = 0.0;
+        for (const auto &c : pile) {
+            if (c.getType() != CardType::STATUS) continue;
+            double basePen = 0.0;
+            if (c.id == CardId::VOID) {
+                basePen = 4.5;
+            } else if (c.id == CardId::BURN) {
+                basePen = c.isUpgraded() ? 5.5 : 3.5;
+            } else if (c.id == CardId::WOUND && !hasMedKit) {
+                basePen = hasPyramid ? 8.5 : 2.2;
+            } else if (c.id == CardId::SLIMED) {
+                basePen = 1.8;
+            } else if (c.id == CardId::DAZED) {
+                basePen = 1.0;
+            }
+            pen += std::max(0.0, basePen - statusSynergyRelief);
+        }
+        return pen;
+    };
+    score -= scorePilePollution(bc.cards.drawPile);
+    score -= scorePilePollution(bc.cards.discardPile);
 
     // 3. ターン途中での評価時は未軽減の被ダメージ見込みを減点し、ターン内一時バフも加点する
     if (midTurn) {

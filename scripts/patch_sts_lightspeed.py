@@ -85,9 +85,11 @@ def patch_simple_agent_cpp() -> bool:
 
 
 def patch_game_action_sapphire_key() -> bool:
-    """宝箱でレリック取得後に青鍵が消えず二重取りできてしまう off-by-one バグを修正する。"""
+    """宝箱でレリック取得後に青鍵が消えず二重取りできてしまう off-by-one バグおよびイベント合法手ビットを修正する。"""
     path = STS_ROOT / "src" / "sim" / "search" / "GameAction.cpp"
     text = path.read_text(encoding="utf-8")
+    new_text = text
+
     old_block = (
         "        case search::GameAction::RewardsActionType::RELIC:\n"
         "            gc.obtainRelic(r.relics[a.getIdx1()]);\n"
@@ -108,8 +110,273 @@ def patch_game_action_sapphire_key() -> bool:
         "            break;\n"
         "        }"
     )
-    if old_block in text:
-        path.write_text(text.replace(old_block, new_block, 1), encoding="utf-8")
+    if old_block in new_text:
+        new_text = new_text.replace(old_block, new_block, 1)
+
+    old_wib_bits = (
+        "        case Event::NEOW:\n"
+        "        case Event::KNOWING_SKULL:\n"
+        "        case Event::THE_WOMAN_IN_BLUE:\n"
+        "            return 0xF;"
+    )
+    new_wib_bits = (
+        "        case Event::NEOW:\n"
+        "        case Event::KNOWING_SKULL:\n"
+        "            return 0xF;\n\n"
+        "        case Event::THE_WOMAN_IN_BLUE: {\n"
+        "            int bits = 0x8;\n"
+        "            if (gc.gold >= 20) bits |= 0x1;\n"
+        "            if (gc.gold >= 30) bits |= 0x2;\n"
+        "            if (gc.gold >= 40) bits |= 0x4;\n"
+        "            return bits;\n"
+        "        }"
+    )
+    if old_wib_bits in new_text:
+        new_text = new_text.replace(old_wib_bits, new_wib_bits, 1)
+
+    if new_text != text:
+        path.write_text(new_text, encoding="utf-8")
+        return True
+    return False
+
+
+def patch_game_context_events_and_buffers() -> bool:
+    """GameContext.cpp 内のイベント Sim-to-Real 不整合バグと固定長スタック配列上限を修正する。"""
+    path = STS_ROOT / "src" / "game" / "GameContext.cpp"
+    text = path.read_text(encoding="utf-8")
+    new_text = text
+
+    # 1. 固定長スタック配列の安全化（Linux GCC stack smashing 防止）
+    new_text = new_text.replace(
+        "    CardId toObtain[15]; // 15 is more strikes/defends then we can ever have right?",
+        "    std::vector<CardId> toObtain(transformCount);",
+        1,
+    )
+    new_text = new_text.replace("    Event tempShrines[20];", "    Event tempShrines[64];", 1)
+    new_text = new_text.replace("    Event tempEvents[14];", "    Event tempEvents[64];", 1)
+
+    # 1b. Neow::Bonus::TRANSFORM_TWO_CARDS で Drawback が CURSE 以外でも呪いが付与されていたバグを修正
+    old_neow_t2 = (
+        "        case Neow::Bonus::TRANSFORM_TWO_CARDS:\n"
+        "            info.transformRng = NEOW_RNG;\n"
+        "            openCardSelectScreen(CardSelectScreenType::TRANSFORM, 2);\n"
+        "            {\n"
+        "                int roll = cardRng.random(static_cast<int>(9));\n"
+        "                deck.obtain(*this, curseCardPool[roll]);\n"
+        "            }\n"
+        "            regainControlAction = returnToMapAction;\n"
+        "            break;"
+    )
+    new_neow_t2 = (
+        "        case Neow::Bonus::TRANSFORM_TWO_CARDS:\n"
+        "            info.transformRng = NEOW_RNG;\n"
+        "            openCardSelectScreen(CardSelectScreenType::TRANSFORM, 2);\n"
+        "            if (o.d == Neow::Drawback::CURSE) {\n"
+        "                int roll = cardRng.random(static_cast<int>(9));\n"
+        "                deck.obtain(*this, curseCardPool[roll]);\n"
+        "            }\n"
+        "            regainControlAction = returnToMapAction;\n"
+        "            break;"
+    )
+    if old_neow_t2 in new_text:
+        new_text = new_text.replace(old_neow_t2, new_neow_t2, 1)
+
+    # 2. DESIGNER_IN_SPIRE: case 1 のゴールド消費欠落 & case 3 / case 4 の break 欠落バグを修正
+    old_designer = (
+        "                case 1:\n"
+        "                    deck.upgradeRandomCards(miscRng, 2);\n"
+        "                    regainControl();\n"
+        "                    break;\n"
+        "\n"
+        "                case 2:\n"
+        "                    loseGold(unfavorable ? 75 : 60);\n"
+        "                    openCardSelectScreen(CardSelectScreenType::REMOVE, 1);\n"
+        "                    break;\n"
+        "\n"
+        "                case 3:\n"
+        "                    loseGold(unfavorable ? 75 : 60);\n"
+        "                    deck.transformRandomCards(miscRng, 2); // TODO\n"
+        "                    regainControl();\n"
+        "\n"
+        "                case 4:\n"
+        "                    loseGold(unfavorable ? 110 : 90);\n"
+        "                    regainControlAction = [=](GameContext &gc) {\n"
+        "                        gc.deck.upgradeRandomCards(miscRng, 1);\n"
+        "                        returnToMapAction(gc);\n"
+        "                    };\n"
+        "                    openCardSelectScreen(CardSelectScreenType::REMOVE, 1);\n"
+    )
+    new_designer = (
+        "                case 1:\n"
+        "                    loseGold(unfavorable ? 50 : 40);\n"
+        "                    deck.upgradeRandomCards(miscRng, 2);\n"
+        "                    regainControl();\n"
+        "                    break;\n"
+        "\n"
+        "                case 2:\n"
+        "                    loseGold(unfavorable ? 75 : 60);\n"
+        "                    openCardSelectScreen(CardSelectScreenType::REMOVE, 1);\n"
+        "                    break;\n"
+        "\n"
+        "                case 3:\n"
+        "                    loseGold(unfavorable ? 75 : 60);\n"
+        "                    deck.transformRandomCards(miscRng, 2);\n"
+        "                    regainControl();\n"
+        "                    break;\n"
+        "\n"
+        "                case 4:\n"
+        "                    loseGold(unfavorable ? 110 : 90);\n"
+        "                    regainControlAction = [=](GameContext &gc) {\n"
+        "                        gc.deck.upgradeRandomCards(miscRng, 1);\n"
+        "                        returnToMapAction(gc);\n"
+        "                    };\n"
+        "                    openCardSelectScreen(CardSelectScreenType::REMOVE, 1);\n"
+        "                    break;\n"
+    )
+    if old_designer in new_text:
+        new_text = new_text.replace(old_designer, new_designer, 1)
+
+    # 3. HYPNOTIZING_COLORED_MUSHROOMS: Eat (idx == 1) が 50g 獲得になっていたバグを実機仕様（25%回復 + Parasite）に修正
+    old_mush = (
+        "            } else if (idx == 1) {\n"
+        "                obtainGold(unfavorable ? 50 : 99);\n"
+        "                regainControl();\n"
+        "\n"
+        "            } else {\n"
+        "                assert(false);\n"
+        "            }\n"
+        "            break;\n"
+        "        }\n"
+        "\n"
+        "        case Event::MYSTERIOUS_SPHERE:"
+    )
+    new_mush = (
+        "            } else if (idx == 1) {\n"
+        "                playerHeal(fractionMaxHp(0.25f));\n"
+        "                deck.obtain(*this, CardId::PARASITE);\n"
+        "                regainControl();\n"
+        "\n"
+        "            } else {\n"
+        "                assert(false);\n"
+        "            }\n"
+        "            break;\n"
+        "        }\n"
+        "\n"
+        "        case Event::MYSTERIOUS_SPHERE:"
+    )
+    if old_mush in new_text:
+        new_text = new_text.replace(old_mush, new_mush, 1)
+
+    # 4. MYSTERIOUS_SPHERE: Leave (idx == 1) で不正にゴールドを獲得していたバグを修正
+    old_sphere = (
+        "            } else if (idx == 1) {\n"
+        "                obtainGold(unfavorable ? 50 : 99);\n"
+        "                regainControl();\n"
+        "\n"
+        "            } else {\n"
+        "                assert(false);\n"
+        "            }\n"
+        "\n"
+        "            break;\n"
+        "        }\n"
+        "\n"
+        "        case Event::THE_NEST:"
+    )
+    new_sphere = (
+        "            } else if (idx == 1) {\n"
+        "                regainControl();\n"
+        "\n"
+        "            } else {\n"
+        "                assert(false);\n"
+        "            }\n"
+        "\n"
+        "            break;\n"
+        "        }\n"
+        "\n"
+        "        case Event::THE_NEST:"
+    )
+    if old_sphere in new_text:
+        new_text = new_text.replace(old_sphere, new_sphere, 1)
+
+    # 5. THE_MAUSOLEUM: Open Coffin (idx == 0) でレリック付与が欠落していたバグを修正
+    old_mausoleum = (
+        "        case Event::THE_MAUSOLEUM: {\n"
+        "            if (idx == 0) {\n"
+        "                auto result = miscRng.randomBoolean();\n"
+        "                if (result || unfavorable) {\n"
+        "                    deck.obtain(*this, CardId::WRITHE);\n"
+        "                }\n"
+        "                regainControl();"
+    )
+    new_mausoleum = (
+        "        case Event::THE_MAUSOLEUM: {\n"
+        "            if (idx == 0) {\n"
+        "                auto r = returnRandomScreenlessRelic(returnRandomRelicTier(relicRng, act));\n"
+        "                obtainRelic(r);\n"
+        "                auto result = miscRng.randomBoolean();\n"
+        "                if (result || unfavorable) {\n"
+        "                    deck.obtain(*this, CardId::WRITHE);\n"
+        "                }\n"
+        "                regainControl();"
+    )
+    if old_mausoleum in new_text:
+        new_text = new_text.replace(old_mausoleum, new_mausoleum, 1)
+
+    # 6. THE_WOMAN_IN_BLUE: ポーション購入時のゴールド消費欠落を修正
+    old_wib = (
+        "        case Event::THE_WOMAN_IN_BLUE: { // The Woman in Blue\n"
+        "            Potion pArr[3];\n"
+        "            switch (idx) {\n"
+        "                case 0: {\n"
+        "                    pArr[0] = getRandomPotion(potionRng, cc);\n"
+        "                    openCombatRewardScreen(Rewards(pArr, 1));\n"
+        "                    break;\n"
+        "                }\n"
+        "                case 1: {\n"
+        "                    pArr[0] = getRandomPotion(potionRng, cc);\n"
+        "                    pArr[1] = getRandomPotion(potionRng, cc);\n"
+        "                    openCombatRewardScreen(Rewards(pArr, 2));\n"
+        "                    break;\n"
+        "                }\n"
+        "                case 2: {\n"
+        "                    pArr[0] = getRandomPotion(potionRng, cc);\n"
+        "                    pArr[1] = getRandomPotion(potionRng, cc);\n"
+        "                    pArr[2] = getRandomPotion(potionRng, cc);\n"
+        "                    openCombatRewardScreen(Rewards(pArr, 3));\n"
+        "                    break;\n"
+        "                }"
+    )
+    new_wib = (
+        "        case Event::THE_WOMAN_IN_BLUE: { // The Woman in Blue\n"
+        "            Potion pArr[3];\n"
+        "            switch (idx) {\n"
+        "                case 0: {\n"
+        "                    loseGold(20);\n"
+        "                    pArr[0] = getRandomPotion(potionRng, cc);\n"
+        "                    openCombatRewardScreen(Rewards(pArr, 1));\n"
+        "                    break;\n"
+        "                }\n"
+        "                case 1: {\n"
+        "                    loseGold(30);\n"
+        "                    pArr[0] = getRandomPotion(potionRng, cc);\n"
+        "                    pArr[1] = getRandomPotion(potionRng, cc);\n"
+        "                    openCombatRewardScreen(Rewards(pArr, 2));\n"
+        "                    break;\n"
+        "                }\n"
+        "                case 2: {\n"
+        "                    loseGold(40);\n"
+        "                    pArr[0] = getRandomPotion(potionRng, cc);\n"
+        "                    pArr[1] = getRandomPotion(potionRng, cc);\n"
+        "                    pArr[2] = getRandomPotion(potionRng, cc);\n"
+        "                    openCombatRewardScreen(Rewards(pArr, 3));\n"
+        "                    break;\n"
+        "                }"
+    )
+    if old_wib in new_text:
+        new_text = new_text.replace(old_wib, new_wib, 1)
+
+    if new_text != text:
+        path.write_text(new_text, encoding="utf-8")
         return True
     return False
 
@@ -121,10 +388,11 @@ def main() -> None:
     map_changed = patch_map_cpp()
     agent_changed = patch_simple_agent_cpp()
     key_changed = patch_game_action_sapphire_key()
+    ctx_changed = patch_game_context_events_and_buffers()
     print(
         f"[patch_sts_lightspeed] headers={hdr_count}, "
         f"Map.cpp={map_changed}, SimpleAgent.cpp={agent_changed}, "
-        f"GameAction.cpp={key_changed}"
+        f"GameAction.cpp={key_changed}, GameContext.cpp={ctx_changed}"
     )
 
 

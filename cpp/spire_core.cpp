@@ -26,6 +26,7 @@
 #include "constants/Relics.h"
 #include "constants/Rooms.h"
 #include "game/GameContext.h"
+#include "game/Neow.h"
 #include "sim/PrintHelpers.h"
 #include "sim/search/Action.h"
 #include "sim/search/GameAction.h"
@@ -108,6 +109,963 @@ static CharacterClass parseCharacter(const std::string &name) {
     if (name == "DEFECT" || name == "defect") return CharacterClass::DEFECT;
     if (name == "WATCHER" || name == "watcher") return CharacterClass::WATCHER;
     throw std::invalid_argument("未対応のキャラクター名です: " + name);
+}
+
+// キャラクターの初期レリックを取得
+static RelicId starterRelicForClass(CharacterClass cc) {
+    switch (cc) {
+        case CharacterClass::IRONCLAD: return RelicId::BURNING_BLOOD;
+        case CharacterClass::SILENT:   return RelicId::RING_OF_THE_SNAKE;
+        case CharacterClass::DEFECT:   return RelicId::CRACKED_CORE;
+        case CharacterClass::WATCHER:  return RelicId::PURE_WATER;
+        default:                       return RelicId::INVALID;
+    }
+}
+
+// イベント・ネオーの 1 選択肢に対する構造化効果仕様（ラベル生成と Python/NN Afterstate 構築の共通ソース）
+struct EventOptionSpec {
+    int option_idx = 0;
+    std::string label;
+    int hp_delta = 0;
+    int max_hp_delta = 0;
+    int gold_delta = 0;
+    std::vector<Card> add_cards;
+    int remove_deck_idx = -1;
+    int remove_count = 0;
+    bool remove_all_strikes = false;
+    bool remove_all_curses = false;
+    int upgrade_count = 0;
+    bool upgrade_random = false;
+    bool upgrade_all_starters = false;
+    bool upgrade_all_cards = false;
+    int duplicate_count = 0;
+    int transform_count = 0;
+    RelicId add_relic = RelicId::INVALID;
+    RelicId lose_relic = RelicId::INVALID;
+    int lose_potion_slot = -1;
+    double random_relic_prob = 0.0;
+    std::string random_relic_tier;
+    double random_curse_prob = 0.0;
+    int card_reward_count = 0;
+    bool card_reward_rare = false;
+    bool card_reward_colorless = false;
+    int potion_reward_count = 0;
+    bool starts_combat = false;
+    std::string combat_risk;
+    bool is_portal_to_boss = false;
+    bool is_repeatable = false;
+    bool is_leave = false;
+};
+
+static EventOptionSpec buildEventOptionSpec(const GameContext &gc, int idx) {
+    EventOptionSpec spec;
+    spec.option_idx = idx;
+    const bool unfavorable = gc.ascension >= 15;
+    const bool noHeal = gc.hasRelic(RelicId::MARK_OF_THE_BLOOM);
+    const bool noGold = gc.hasRelic(RelicId::ECTOPLASM);
+
+    auto clampHeal = [&](int amt) -> int {
+        if (noHeal || amt <= 0) return 0;
+        return std::min(amt, std::max(0, gc.maxHp + spec.max_hp_delta - gc.curHp));
+    };
+    auto clampGoldGain = [&](int amt) -> int {
+        return (noGold || amt <= 0) ? 0 : amt;
+    };
+
+    std::ostringstream oss;
+    switch (gc.curEvent) {
+        case Event::NEOW: {
+            if (idx >= 0 && idx < 4) {
+                const auto &opt = gc.info.neowRewards[idx];
+                const int bIdx = static_cast<int>(opt.r);
+                const int dIdx = static_cast<int>(opt.d);
+                oss << "Neow #" << idx << ": " << Neow::bonusStrings[bIdx];
+                if (opt.d != Neow::Drawback::NONE && opt.d != Neow::Drawback::INVALID) {
+                    oss << " [" << Neow::drawbackStrings[dIdx] << "]";
+                }
+
+                switch (opt.d) {
+                    case Neow::Drawback::TEN_PERCENT_HP_LOSS: {
+                        const int newMax = static_cast<int>(0.9f * static_cast<float>(gc.maxHp));
+                        spec.max_hp_delta -= (gc.maxHp - newMax);
+                        if (gc.curHp > newMax) {
+                            spec.hp_delta -= (gc.curHp - newMax);
+                        }
+                        break;
+                    }
+                    case Neow::Drawback::NO_GOLD:
+                        spec.gold_delta -= gc.gold;
+                        break;
+                    case Neow::Drawback::CURSE:
+                        spec.random_curse_prob = 1.0;
+                        break;
+                    case Neow::Drawback::PERCENT_DAMAGE: {
+                        const int newHp = (gc.curHp / 10) * 7;
+                        spec.hp_delta -= (gc.curHp - newHp);
+                        break;
+                    }
+                    case Neow::Drawback::LOSE_STARTER_RELIC:
+                        spec.lose_relic = starterRelicForClass(gc.cc);
+                        break;
+                    default:
+                        break;
+                }
+
+                switch (opt.r) {
+                    case Neow::Bonus::THREE_CARDS:
+                        spec.card_reward_count = 1;
+                        break;
+                    case Neow::Bonus::ONE_RANDOM_RARE_CARD:
+                        spec.card_reward_count = 1;
+                        spec.card_reward_rare = true;
+                        break;
+                    case Neow::Bonus::REMOVE_CARD:
+                        spec.remove_count = 1;
+                        break;
+                    case Neow::Bonus::UPGRADE_CARD:
+                        spec.upgrade_count = 1;
+                        break;
+                    case Neow::Bonus::TRANSFORM_CARD:
+                        spec.transform_count = 1;
+                        break;
+                    case Neow::Bonus::RANDOM_COLORLESS:
+                        spec.card_reward_count = 1;
+                        spec.card_reward_colorless = true;
+                        break;
+                    case Neow::Bonus::THREE_SMALL_POTIONS:
+                        spec.potion_reward_count = 3;
+                        break;
+                    case Neow::Bonus::RANDOM_COMMON_RELIC:
+                        spec.random_relic_prob = 1.0;
+                        spec.random_relic_tier = "COMMON";
+                        break;
+                    case Neow::Bonus::TEN_PERCENT_HP_BONUS: {
+                        const int gain = static_cast<int>(static_cast<float>(gc.maxHp) * 0.1f);
+                        spec.max_hp_delta += gain;
+                        spec.hp_delta += clampHeal(gain);
+                        break;
+                    }
+                    case Neow::Bonus::THREE_ENEMY_KILL:
+                        spec.add_relic = RelicId::NEOWS_LAMENT;
+                        break;
+                    case Neow::Bonus::HUNDRED_GOLD:
+                        spec.gold_delta += clampGoldGain(100);
+                        break;
+                    case Neow::Bonus::RANDOM_COLORLESS_2:
+                        spec.card_reward_count = 1;
+                        spec.card_reward_rare = true;
+                        spec.card_reward_colorless = true;
+                        break;
+                    case Neow::Bonus::REMOVE_TWO:
+                        spec.remove_count = 2;
+                        break;
+                    case Neow::Bonus::ONE_RARE_RELIC:
+                        spec.random_relic_prob = 1.0;
+                        spec.random_relic_tier = "RARE";
+                        break;
+                    case Neow::Bonus::THREE_RARE_CARDS:
+                        spec.card_reward_count = 1;
+                        spec.card_reward_rare = true;
+                        break;
+                    case Neow::Bonus::TWO_FIFTY_GOLD:
+                        spec.gold_delta += clampGoldGain(250);
+                        break;
+                    case Neow::Bonus::TRANSFORM_TWO_CARDS:
+                        spec.transform_count = 2;
+                        break;
+                    case Neow::Bonus::TWENTY_PERCENT_HP_BONUS: {
+                        const int gain = static_cast<int>(static_cast<float>(gc.maxHp) * 0.2f);
+                        spec.max_hp_delta += gain;
+                        spec.hp_delta += clampHeal(gain);
+                        break;
+                    }
+                    case Neow::Bonus::BOSS_RELIC:
+                        spec.random_relic_prob = 1.0;
+                        spec.random_relic_tier = "BOSS";
+                        break;
+                    default:
+                        break;
+                }
+            } else {
+                oss << "Neow Option #" << idx;
+            }
+            break;
+        }
+        case Event::OMINOUS_FORGE:
+            if (idx == 0) {
+                oss << "[Forge] Upgrade a card";
+                spec.upgrade_count = 1;
+            } else if (idx == 1) {
+                oss << "[Rummage] Obtain Warped Tongs + Curse (Pain)";
+                spec.add_relic = RelicId::WARPED_TONGS;
+                spec.add_cards.emplace_back(CardId::PAIN);
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::PLEADING_VAGRANT:
+            if (idx == 0) {
+                oss << "[Give 85 Gold] Obtain random Relic";
+                spec.gold_delta = -85;
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "ANY";
+            } else if (idx == 1) {
+                oss << "[Rob] Obtain random Relic + Curse (Shame)";
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "ANY";
+                spec.add_cards.emplace_back(CardId::SHAME);
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::ANCIENT_WRITING:
+            if (idx == 0) {
+                oss << "[Elegance] Remove a card";
+                spec.remove_count = 1;
+            } else {
+                oss << "[Simplicity] Upgrade all Strikes and Defends";
+                spec.upgrade_all_starters = true;
+            }
+            break;
+
+        case Event::OLD_BEGGAR:
+            if (idx == 0) {
+                oss << "[Offer 75 Gold] Remove a card";
+                spec.gold_delta = -75;
+                spec.remove_count = 1;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::BIG_FISH:
+            if (idx == 0) {
+                oss << "[Banana] Heal " << gc.info.hpAmount0 << " HP";
+                spec.hp_delta = clampHeal(gc.info.hpAmount0);
+            } else if (idx == 1) {
+                oss << "[Donut] Max HP +5";
+                spec.max_hp_delta = 5;
+                spec.hp_delta = clampHeal(5);
+            } else {
+                oss << "[Box] Random Relic + Curse (Regret)";
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "ANY";
+                spec.add_cards.emplace_back(CardId::REGRET);
+            }
+            break;
+
+        case Event::COLOSSEUM:
+            if (gc.info.eventData == 0) {
+                oss << "[Fight] Colosseum Round 1";
+                spec.starts_combat = true;
+                spec.combat_risk = "NORMAL";
+            } else if (idx == 0) {
+                oss << "[Cowardice] Escape";
+                spec.is_leave = true;
+            } else {
+                oss << "[Victory] Double Elite Fight for Rare+Uncommon Relics & 100g";
+                spec.starts_combat = true;
+                spec.combat_risk = "ELITE";
+                spec.random_relic_prob = 2.0;
+                spec.random_relic_tier = "RARE";
+                spec.gold_delta = clampGoldGain(100);
+            }
+            break;
+
+        case Event::CURSED_TOME: {
+            const int phase = gc.info.eventData;
+            const int finalLoss = unfavorable ? 15 : 10;
+            if (phase == 0) {
+                if (idx == 0) {
+                    oss << "[Read] Read Cursed Tome (-" << (6 + finalLoss) << " HP total for Book Relic)";
+                    spec.hp_delta = -(6 + finalLoss);
+                    spec.random_relic_prob = 1.0;
+                    spec.random_relic_tier = "BOOK";
+                } else {
+                    oss << "[Leave] Nothing happens";
+                    spec.is_leave = true;
+                }
+            } else if (phase >= 1 && phase <= 3) {
+                oss << "[Continue] Lose " << phase << " HP";
+                spec.hp_delta = -phase;
+            } else {
+                if (idx == 5) {
+                    oss << "[Take] Obtain Book Relic (-" << finalLoss << " HP)";
+                    spec.hp_delta = -finalLoss;
+                    spec.random_relic_prob = 1.0;
+                    spec.random_relic_tier = "BOOK";
+                } else {
+                    oss << "[Stop] Lose 3 HP and leave";
+                    spec.hp_delta = -3;
+                    spec.is_leave = true;
+                }
+            }
+            break;
+        }
+
+        case Event::DEAD_ADVENTURER:
+            if (idx == 0) {
+                const int chance = gc.info.phase * 25 + (unfavorable ? 35 : 25);
+                oss << "[Search] Find Loot (" << chance << "% Elite fight)";
+                spec.starts_combat = true;
+                spec.combat_risk = "ELITE";
+                spec.random_relic_prob = 0.5;
+                spec.random_relic_tier = "ANY";
+                spec.gold_delta = clampGoldGain(15);
+                spec.is_repeatable = true;
+            } else {
+                oss << "[Escape] Leave safely";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::DESIGNER_IN_SPIRE: {
+            const int cost0 = unfavorable ? 50 : 40;
+            const int cost1 = unfavorable ? 75 : 60;
+            const int cost2 = unfavorable ? 110 : 90;
+            const int hpCost = unfavorable ? 5 : 3;
+            switch (idx) {
+                case 0:
+                    oss << "[Adjustments] -" << cost0 << "g, Upgrade 1 card";
+                    spec.gold_delta = -cost0;
+                    spec.upgrade_count = 1;
+                    break;
+                case 1:
+                    oss << "[Adjustments] -" << cost0 << "g, Upgrade 2 random cards";
+                    spec.gold_delta = -cost0;
+                    spec.upgrade_count = 2;
+                    spec.upgrade_random = true;
+                    break;
+                case 2:
+                    oss << "[Clean Up] -" << cost1 << "g, Remove 1 card";
+                    spec.gold_delta = -cost1;
+                    spec.remove_count = 1;
+                    break;
+                case 3:
+                    oss << "[Clean Up] -" << cost1 << "g, Transform 2 random cards";
+                    spec.gold_delta = -cost1;
+                    spec.transform_count = 2;
+                    break;
+                case 4:
+                    oss << "[Full Service] -" << cost2 << "g, Remove 1 & Upgrade 1 random";
+                    spec.gold_delta = -cost2;
+                    spec.remove_count = 1;
+                    spec.upgrade_count = 1;
+                    spec.upgrade_random = true;
+                    break;
+                default:
+                    oss << "[Punch] Lose " << hpCost << " HP and leave";
+                    spec.hp_delta = -hpCost;
+                    spec.is_leave = true;
+                    break;
+            }
+            break;
+        }
+
+        case Event::AUGMENTER:
+            if (idx == 0) {
+                oss << "[Test J.A.X.] Obtain J.A.X.";
+                spec.add_cards.emplace_back(CardId::JAX);
+            } else if (idx == 1) {
+                oss << "[Become Test Subject] Transform 2 cards";
+                spec.transform_count = 2;
+            } else {
+                oss << "[Ingest Mutagens] Obtain Mutagenic Strength";
+                spec.add_relic = RelicId::MUTAGENIC_STRENGTH;
+            }
+            break;
+
+        case Event::DUPLICATOR:
+            if (idx == 0) {
+                oss << "[Pray] Duplicate a card";
+                spec.duplicate_count = 1;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::FACE_TRADER:
+            if (idx == 0) {
+                const int gGain = unfavorable ? 50 : 75;
+                oss << "[Touch] -" << gc.info.hpAmount0 << " HP, +" << gGain << "g";
+                spec.hp_delta = -gc.info.hpAmount0;
+                spec.gold_delta = clampGoldGain(gGain);
+            } else if (idx == 1) {
+                oss << "[Trade] 50% Good Face / 50% Bad Face";
+                spec.random_relic_prob = 0.4;
+                spec.random_relic_tier = "FACE";
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::FALLING:
+            if (idx == 0 && gc.info.skillCardDeckIdx >= 0 && gc.info.skillCardDeckIdx < gc.deck.size()) {
+                const auto &c = gc.deck.cards[gc.info.skillCardDeckIdx];
+                oss << "[Land] Lose Skill: " << c.getName() << (c.isUpgraded() ? "+" : "");
+                spec.remove_deck_idx = gc.info.skillCardDeckIdx;
+            } else if (idx == 1 && gc.info.powerCardDeckIdx >= 0 && gc.info.powerCardDeckIdx < gc.deck.size()) {
+                const auto &c = gc.deck.cards[gc.info.powerCardDeckIdx];
+                oss << "[Channel] Lose Power: " << c.getName() << (c.isUpgraded() ? "+" : "");
+                spec.remove_deck_idx = gc.info.powerCardDeckIdx;
+            } else if (idx == 2 && gc.info.attackCardDeckIdx >= 0 && gc.info.attackCardDeckIdx < gc.deck.size()) {
+                const auto &c = gc.deck.cards[gc.info.attackCardDeckIdx];
+                oss << "[Strike] Lose Attack: " << c.getName() << (c.isUpgraded() ? "+" : "");
+                spec.remove_deck_idx = gc.info.attackCardDeckIdx;
+            } else {
+                oss << "[Splat] Lose nothing";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::FORGOTTEN_ALTAR:
+            if (idx == 0) {
+                oss << "[Offer Golden Idol] Obtain Bloody Idol";
+                spec.lose_relic = RelicId::GOLDEN_IDOL;
+                spec.add_relic = RelicId::BLOODY_IDOL;
+            } else if (idx == 1) {
+                oss << "[Sacrifice] +5 Max HP, -" << gc.info.hpAmount0 << " HP";
+                spec.max_hp_delta = 5;
+                spec.hp_delta = clampHeal(5) - gc.info.hpAmount0;
+            } else {
+                oss << "[Desecrate] Become Cursed (Decay)";
+                spec.add_cards.emplace_back(CardId::DECAY);
+            }
+            break;
+
+        case Event::THE_DIVINE_FOUNTAIN:
+            if (idx == 0) {
+                oss << "[Drink] Remove all Curses";
+                spec.remove_all_curses = true;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::GHOSTS:
+            if (idx == 0) {
+                const int appCount = unfavorable ? 3 : 5;
+                oss << "[Accept] Obtain " << appCount << " Apparitions, -" << gc.info.hpAmount0 << " Max HP";
+                spec.max_hp_delta = -gc.info.hpAmount0;
+                const int newMax = std::max(1, gc.maxHp - gc.info.hpAmount0);
+                if (gc.curHp > newMax) {
+                    spec.hp_delta = -(gc.curHp - newMax);
+                }
+                for (int i = 0; i < appCount; ++i) {
+                    spec.add_cards.emplace_back(CardId::APPARITION);
+                }
+            } else {
+                oss << "[Refuse] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::GOLDEN_IDOL:
+            if (idx == 0) {
+                oss << "[Take] Obtain Golden Idol (triggers trap)";
+                spec.add_relic = RelicId::GOLDEN_IDOL;
+                spec.max_hp_delta = -gc.info.hpAmount1;
+                const int newMax = std::max(1, gc.maxHp - gc.info.hpAmount1);
+                if (gc.curHp > newMax) {
+                    spec.hp_delta = -(gc.curHp - newMax);
+                }
+            } else if (idx == 1) {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            } else if (idx == 2) {
+                oss << "[Outrun] Become Cursed (Injury)";
+                spec.add_cards.emplace_back(CardId::INJURY);
+            } else if (idx == 3) {
+                oss << "[Smash] Take " << gc.info.hpAmount0 << " damage";
+                spec.hp_delta = -gc.info.hpAmount0;
+            } else {
+                oss << "[Hide] Lose " << gc.info.hpAmount1 << " Max HP";
+                spec.max_hp_delta = -gc.info.hpAmount1;
+                const int newMax = std::max(1, gc.maxHp - gc.info.hpAmount1);
+                if (gc.curHp > newMax) {
+                    spec.hp_delta = -(gc.curHp - newMax);
+                }
+            }
+            break;
+
+        case Event::GOLDEN_SHRINE:
+            if (idx == 0) {
+                const int gGain = unfavorable ? 50 : 100;
+                oss << "[Pray] Gain " << gGain << " Gold";
+                spec.gold_delta = clampGoldGain(gGain);
+            } else if (idx == 1) {
+                oss << "[Desecrate] Gain 275 Gold + Curse (Regret)";
+                spec.gold_delta = clampGoldGain(275);
+                spec.add_cards.emplace_back(CardId::REGRET);
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::WING_STATUE:
+            if (idx == 0) {
+                oss << "[Pray] Remove a card, -7 HP";
+                spec.hp_delta = -7;
+                spec.remove_count = 1;
+            } else if (idx == 1) {
+                oss << "[Destroy] Gain 50-80 Gold";
+                spec.gold_delta = clampGoldGain(65);
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::KNOWING_SKULL:
+            if (idx == 0) {
+                oss << "[Riches?] +90 Gold, -" << gc.info.hpAmount0 << " HP";
+                spec.hp_delta = -gc.info.hpAmount0;
+                spec.gold_delta = clampGoldGain(90);
+                spec.is_repeatable = true;
+            } else if (idx == 1) {
+                oss << "[Success?] Random Colorless Card, -" << gc.info.hpAmount1 << " HP";
+                spec.hp_delta = -gc.info.hpAmount1;
+                spec.card_reward_count = 1;
+                spec.card_reward_colorless = true;
+                spec.is_repeatable = true;
+            } else if (idx == 2) {
+                oss << "[A Pick Me Up?] Random Potion, -" << gc.info.hpAmount2 << " HP";
+                spec.hp_delta = -gc.info.hpAmount2;
+                spec.potion_reward_count = 1;
+                spec.is_repeatable = true;
+            } else {
+                oss << "[How do I leave?] Lose 6 HP and leave";
+                spec.hp_delta = -6;
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::THE_SSSSSERPENT:
+            if (idx == 0) {
+                const int gGain = unfavorable ? 150 : 175;
+                oss << "[Agree] Gain " << gGain << " Gold + Curse (Doubt)";
+                spec.gold_delta = clampGoldGain(gGain);
+                spec.add_cards.emplace_back(CardId::DOUBT);
+            } else {
+                oss << "[Disagree] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::LIVING_WALL:
+            if (idx == 0) {
+                oss << "[Forget] Remove a card";
+                spec.remove_count = 1;
+            } else if (idx == 1) {
+                oss << "[Change] Transform a card";
+                spec.transform_count = 1;
+            } else {
+                oss << "[Grow] Upgrade a card";
+                spec.upgrade_count = 1;
+            }
+            break;
+
+        case Event::MASKED_BANDITS:
+            if (idx == 0) {
+                oss << "[Pay] Lose ALL Gold (-" << gc.gold << "g)";
+                spec.gold_delta = -gc.gold;
+            } else {
+                oss << "[Fight!] Defeat Masked Bandits for Red Mask + Gold + Card";
+                spec.starts_combat = true;
+                spec.combat_risk = "NORMAL";
+                spec.add_relic = RelicId::RED_MASK;
+                spec.gold_delta = clampGoldGain(30);
+                spec.card_reward_count = 1;
+            }
+            break;
+
+        case Event::MINDBLOOM:
+            if (idx == 0) {
+                oss << "[I am War] Fight Act 1 Boss for Rare Relic + Gold + Card";
+                spec.starts_combat = true;
+                spec.combat_risk = "BOSS";
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "RARE";
+                spec.gold_delta = clampGoldGain(unfavorable ? 25 : 50);
+                spec.card_reward_count = 1;
+            } else if (idx == 1) {
+                oss << "[I am Awake] Upgrade all cards + Mark of the Bloom (No Heal)";
+                spec.upgrade_all_cards = true;
+                spec.add_relic = RelicId::MARK_OF_THE_BLOOM;
+            } else if (idx == 2) {
+                oss << "[I am Rich] +999 Gold + 2 Normality";
+                spec.gold_delta = clampGoldGain(999);
+                spec.add_cards.emplace_back(CardId::NORMALITY);
+                spec.add_cards.emplace_back(CardId::NORMALITY);
+            } else {
+                oss << "[I am Healthy] Heal to full + Curse (Doubt)";
+                spec.hp_delta = clampHeal(gc.maxHp);
+                spec.add_cards.emplace_back(CardId::DOUBT);
+            }
+            break;
+
+        case Event::HYPNOTIZING_COLORED_MUSHROOMS:
+            if (idx == 0) {
+                oss << "[Stomp] Fight Mushrooms for Odd Mushroom + Gold + Card";
+                spec.starts_combat = true;
+                spec.combat_risk = "NORMAL";
+                spec.add_relic = RelicId::ODD_MUSHROOM;
+                spec.gold_delta = clampGoldGain(25);
+                spec.card_reward_count = 1;
+            } else {
+                const int healAmt = static_cast<int>(static_cast<float>(gc.maxHp) * 0.25f);
+                oss << "[Eat] Heal " << healAmt << " HP + Curse (Parasite)";
+                spec.hp_delta = clampHeal(healAmt);
+                spec.add_cards.emplace_back(CardId::PARASITE);
+            }
+            break;
+
+        case Event::MYSTERIOUS_SPHERE:
+            if (idx == 0) {
+                oss << "[Open Sphere] Fight 2 Orb Walkers for Rare Relic + 50g + Card";
+                spec.starts_combat = true;
+                spec.combat_risk = "ELITE";
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "RARE";
+                spec.gold_delta = clampGoldGain(50);
+                spec.card_reward_count = 1;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::THE_NEST:
+            if (idx == 0) {
+                const int gGain = unfavorable ? 50 : 99;
+                oss << "[Smash and Grab] Gain " << gGain << " Gold";
+                spec.gold_delta = clampGoldGain(gGain);
+            } else {
+                oss << "[Stay in Line] Obtain Ritual Dagger, -6 HP";
+                spec.hp_delta = -6;
+                spec.add_cards.emplace_back(CardId::RITUAL_DAGGER);
+            }
+            break;
+
+        case Event::NLOTH:
+            if (idx == 0 && gc.info.relicIdx0 >= 0 && gc.info.relicIdx0 < gc.relics.size()) {
+                const auto r1 = gc.relics.relics[gc.info.relicIdx0].id;
+                oss << "[Offer " << getRelicName(r1) << "] Obtain N'loth's Gift";
+                spec.lose_relic = r1;
+                spec.add_relic = RelicId::NLOTHS_GIFT;
+            } else if (idx == 1 && gc.info.relicIdx1 >= 0 && gc.info.relicIdx1 < gc.relics.size()) {
+                const auto r2 = gc.relics.relics[gc.info.relicIdx1].id;
+                oss << "[Offer " << getRelicName(r2) << "] Obtain N'loth's Gift";
+                spec.lose_relic = r2;
+                spec.add_relic = RelicId::NLOTHS_GIFT;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::NOTE_FOR_YOURSELF:
+            if (idx == 0) {
+                oss << "[Take and Give] Obtain " << gc.noteForYourselfCard.getName() << " & store 1 card";
+                spec.add_cards.push_back(gc.noteForYourselfCard);
+                spec.remove_count = 1;
+            } else {
+                oss << "[Ignore] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::PURIFIER:
+            if (idx == 0) {
+                oss << "[Pray] Remove a card";
+                spec.remove_count = 1;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::SCRAP_OOZE:
+            if (idx == 0) {
+                const int phase = gc.info.eventData;
+                const int hpLoss = (unfavorable ? 5 : 3) + phase;
+                const int chance = std::min(100, 10 * phase + 25);
+                oss << "[Reach Inside] -" << hpLoss << " HP, " << chance << "% Relic";
+                spec.hp_delta = -hpLoss;
+                spec.random_relic_prob = static_cast<double>(chance) / 100.0;
+                spec.random_relic_tier = "ANY";
+                spec.is_repeatable = true;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::SECRET_PORTAL:
+            if (idx == 0) {
+                oss << "[Enter the Portal] Immediately travel to Act 3 Boss";
+                spec.is_portal_to_boss = true;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::SENSORY_STONE:
+            if (idx == 0) {
+                oss << "[Recall x1] Add 1 Colorless Card reward";
+                spec.card_reward_count = 1;
+                spec.card_reward_colorless = true;
+            } else if (idx == 1) {
+                oss << "[Recall x2] Add 2 Colorless Card rewards, -5 HP";
+                spec.hp_delta = -5;
+                spec.card_reward_count = 2;
+                spec.card_reward_colorless = true;
+            } else {
+                oss << "[Recall x3] Add 3 Colorless Card rewards, -10 HP";
+                spec.hp_delta = -10;
+                spec.card_reward_count = 3;
+                spec.card_reward_colorless = true;
+            }
+            break;
+
+        case Event::SHINING_LIGHT:
+            if (idx == 0) {
+                oss << "[Enter] Upgrade 2 random cards, -" << gc.info.hpAmount0 << " HP";
+                spec.hp_delta = -gc.info.hpAmount0;
+                spec.upgrade_count = 2;
+                spec.upgrade_random = true;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::THE_CLERIC:
+            if (idx == 0) {
+                oss << "[Heal] -35g, Heal " << gc.info.hpAmount0 << " HP";
+                spec.gold_delta = -35;
+                spec.hp_delta = clampHeal(gc.info.hpAmount0);
+            } else if (idx == 1) {
+                const int cost = unfavorable ? 75 : 50;
+                oss << "[Purify] -" << cost << "g, Remove a card";
+                spec.gold_delta = -cost;
+                spec.remove_count = 1;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::THE_JOUST:
+            if (idx == 0) {
+                oss << "[Murderer] Bet 50g (70% win 100g, EV +20g)";
+                spec.gold_delta = clampGoldGain(70) - 50;
+            } else {
+                oss << "[Owner] Bet 50g (30% win 250g, EV +25g)";
+                spec.gold_delta = clampGoldGain(75) - 50;
+            }
+            break;
+
+        case Event::THE_LIBRARY:
+            if (idx == 0) {
+                oss << "[Read] Choose 1 of 20 cards";
+                spec.card_reward_count = 2; // 20択は通常の3択約2回分相当の選択質
+            } else {
+                oss << "[Sleep] Heal " << gc.info.hpAmount0 << " HP";
+                spec.hp_delta = clampHeal(gc.info.hpAmount0);
+            }
+            break;
+
+        case Event::THE_MAUSOLEUM:
+            if (idx == 0) {
+                oss << "[Open Coffin] Random Relic + " << (unfavorable ? "100%" : "50%") << " Writhe";
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "ANY";
+                if (unfavorable) {
+                    spec.add_cards.emplace_back(CardId::WRITHE);
+                } else {
+                    spec.random_curse_prob = 0.5;
+                }
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::THE_MOAI_HEAD:
+            if (idx == 0) {
+                oss << "[Jump Inside] Heal to full, -" << gc.info.hpAmount0 << " Max HP";
+                spec.max_hp_delta = -gc.info.hpAmount0;
+                const int newMax = std::max(1, gc.maxHp - gc.info.hpAmount0);
+                spec.hp_delta = noHeal ? std::min(0, newMax - gc.curHp) : (newMax - gc.curHp);
+            } else if (idx == 1) {
+                oss << "[Offer Golden Idol] +333 Gold, Lose Golden Idol";
+                spec.gold_delta = clampGoldGain(333);
+                spec.lose_relic = RelicId::GOLDEN_IDOL;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::THE_WOMAN_IN_BLUE:
+            if (idx == 0) {
+                oss << "[Buy 1 Potion] -20g";
+                spec.gold_delta = -20;
+                spec.potion_reward_count = 1;
+            } else if (idx == 1) {
+                oss << "[Buy 2 Potions] -30g";
+                spec.gold_delta = -30;
+                spec.potion_reward_count = 2;
+            } else if (idx == 2) {
+                oss << "[Buy 3 Potions] -40g";
+                spec.gold_delta = -40;
+                spec.potion_reward_count = 3;
+            } else {
+                if (unfavorable) {
+                    oss << "[Leave] Lose " << gc.info.hpAmount0 << " HP";
+                    spec.hp_delta = -gc.info.hpAmount0;
+                } else {
+                    oss << "[Leave] Nothing happens";
+                }
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::TOMB_OF_LORD_RED_MASK:
+            if (idx == 0) {
+                oss << "[Don the Red Mask] Gain 222 Gold";
+                spec.gold_delta = clampGoldGain(222);
+            } else if (idx == 1) {
+                oss << "[Offer " << gc.gold << "g] Lose all Gold, Obtain Red Mask";
+                spec.gold_delta = -gc.gold;
+                spec.add_relic = RelicId::RED_MASK;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::TRANSMORGRIFIER:
+            if (idx == 0) {
+                oss << "[Pray] Transform a card";
+                spec.transform_count = 1;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::UPGRADE_SHRINE:
+            if (idx == 0) {
+                oss << "[Pray] Upgrade a card";
+                spec.upgrade_count = 1;
+            } else {
+                oss << "[Leave] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::VAMPIRES:
+            if (idx == 0) {
+                oss << "[Offer Blood Vial] Replace all Strikes with 5 Bites";
+                spec.lose_relic = RelicId::BLOOD_VIAL;
+                spec.remove_all_strikes = true;
+                for (int i = 0; i < 5; ++i) {
+                    spec.add_cards.emplace_back(CardId::BITE);
+                }
+            } else if (idx == 1) {
+                oss << "[Accept] Replace all Strikes with 5 Bites, -" << gc.info.hpAmount0 << " Max HP";
+                spec.max_hp_delta = -gc.info.hpAmount0;
+                const int newMax = std::max(1, gc.maxHp - gc.info.hpAmount0);
+                if (gc.curHp > newMax) {
+                    spec.hp_delta = -(gc.curHp - newMax);
+                }
+                spec.remove_all_strikes = true;
+                for (int i = 0; i < 5; ++i) {
+                    spec.add_cards.emplace_back(CardId::BITE);
+                }
+            } else {
+                oss << "[Refuse] Nothing happens";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::WE_MEET_AGAIN:
+            if (idx == 0 && gc.info.potionIdx >= 0 && gc.info.potionIdx < gc.potionCapacity) {
+                oss << "[Give Potion] Lose " << getPotionName(gc.potions[gc.info.potionIdx]) << " for random Relic";
+                spec.lose_potion_slot = gc.info.potionIdx;
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "ANY";
+            } else if (idx == 1 && gc.info.gold > 0) {
+                oss << "[Give " << gc.info.gold << "g] Obtain random Relic";
+                spec.gold_delta = -gc.info.gold;
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "ANY";
+            } else if (idx == 2 && gc.info.cardIdx >= 0 && gc.info.cardIdx < gc.deck.size()) {
+                const auto &c = gc.deck.cards[gc.info.cardIdx];
+                oss << "[Give Card: " << c.getName() << (c.isUpgraded() ? "+" : "") << "] Obtain random Relic";
+                spec.remove_deck_idx = gc.info.cardIdx;
+                spec.random_relic_prob = 1.0;
+                spec.random_relic_tier = "ANY";
+            } else {
+                oss << "[Attack] Leave without trading";
+                spec.is_leave = true;
+            }
+            break;
+
+        case Event::WHEEL_OF_CHANGE:
+            oss << "[Play] Spin the Wheel of Change";
+            break;
+
+        case Event::WINDING_HALLS:
+            if (idx == 0) {
+                oss << "[Embrace Madness] Obtain 2 Madness, -" << gc.info.hpAmount0 << " HP";
+                spec.hp_delta = -gc.info.hpAmount0;
+                spec.add_cards.emplace_back(CardId::MADNESS);
+                spec.add_cards.emplace_back(CardId::MADNESS);
+            } else if (idx == 1) {
+                oss << "[Press On] Heal " << gc.info.hpAmount1 << " HP + Curse (Writhe)";
+                spec.hp_delta = clampHeal(gc.info.hpAmount1);
+                spec.add_cards.emplace_back(CardId::WRITHE);
+            } else {
+                oss << "[Retrace Your Steps] Lose " << gc.info.hpAmount2 << " Max HP";
+                spec.max_hp_delta = -gc.info.hpAmount2;
+                const int newMax = std::max(1, gc.maxHp - gc.info.hpAmount2);
+                if (gc.curHp > newMax) {
+                    spec.hp_delta = -(gc.curHp - newMax);
+                }
+            }
+            break;
+
+        case Event::WORLD_OF_GOOP:
+            if (idx == 0) {
+                oss << "[Gather Gold] +75 Gold, -11 HP";
+                spec.hp_delta = -11;
+                spec.gold_delta = clampGoldGain(75);
+            } else {
+                oss << "[Leave It] Lose " << gc.info.goldLoss << " Gold";
+                spec.gold_delta = -gc.info.goldLoss;
+            }
+            break;
+
+        default:
+            oss << "Event Option #" << idx;
+            break;
+    }
+
+    spec.label = oss.str();
+    return spec;
 }
 
 // 非戦闘行動の人間可読ラベルを生成する（思考可視化用）
@@ -246,7 +1204,7 @@ static std::string describeGameAction(const GameContext &gc, const search::GameA
             oss << (a.getIdx1() == 0 ? "Open Chest" : "Skip Chest");
             break;
         case ScreenState::EVENT_SCREEN:
-            oss << "Event Option #" << a.getIdx1();
+            oss << buildEventOptionSpec(gc, a.getIdx1()).label;
             break;
         default:
             oss << "GameAction " << a.bits;
@@ -712,9 +1670,77 @@ public:
                 d["shop"] = sh;
             } else if (gc.screenState == ScreenState::EVENT_SCREEN) {
                 py::dict ev;
-                ev["event_id"] = static_cast<int>(gc.curEvent);
+                const int evIdx = static_cast<int>(gc.curEvent);
+                ev["event_id"] = evIdx;
+                ev["event_key"] = (evIdx >= 0 && evIdx <= static_cast<int>(Event::WORLD_OF_GOOP))
+                    ? eventIdStrings[evIdx] : "UNKNOWN";
+                ev["event_name"] = (evIdx >= 0 && evIdx <= static_cast<int>(Event::WORLD_OF_GOOP))
+                    ? eventGameNames[evIdx] : "Unknown Event";
                 ev["event_data"] = gc.info.eventData;
-                d["event"] = ev;
+
+                py::list optList;
+                for (int i = 0; i < static_cast<int>(cachedGameActions.size()); ++i) {
+                    const int optIdx = cachedGameActions[i].getIdx1();
+                    const auto spec = buildEventOptionSpec(gc, optIdx);
+                    py::dict od;
+                    od["action_index"] = i;
+                    od["option_idx"] = spec.option_idx;
+                    od["label"] = spec.label;
+                    od["hp_delta"] = spec.hp_delta;
+                    od["max_hp_delta"] = spec.max_hp_delta;
+                    od["gold_delta"] = spec.gold_delta;
+
+                    py::list addCards;
+                    for (const auto &c : spec.add_cards) {
+                        py::dict cd;
+                        cd["id"] = static_cast<int>(c.id);
+                        cd["name"] = c.getName();
+                        cd["upgraded"] = c.isUpgraded();
+                        cd["upgrade_count"] = c.getUpgraded();
+                        cd["type"] = static_cast<int>(c.getType());
+                        cd["rarity"] = static_cast<int>(c.getRarity());
+                        addCards.append(std::move(cd));
+                    }
+                    od["add_cards"] = std::move(addCards);
+                    od["remove_deck_idx"] = spec.remove_deck_idx;
+                    od["remove_count"] = spec.remove_count;
+                    od["remove_all_strikes"] = spec.remove_all_strikes;
+                    od["remove_all_curses"] = spec.remove_all_curses;
+                    od["upgrade_count"] = spec.upgrade_count;
+                    od["upgrade_random"] = spec.upgrade_random;
+                    od["upgrade_all_starters"] = spec.upgrade_all_starters;
+                    od["upgrade_all_cards"] = spec.upgrade_all_cards;
+                    od["duplicate_count"] = spec.duplicate_count;
+                    od["transform_count"] = spec.transform_count;
+
+                    if (spec.add_relic != RelicId::INVALID) {
+                        py::dict rd;
+                        rd["id"] = static_cast<int>(spec.add_relic);
+                        rd["name"] = getRelicName(spec.add_relic);
+                        rd["data"] = (spec.add_relic == RelicId::NEOWS_LAMENT) ? 3 : 0;
+                        od["add_relic"] = std::move(rd);
+                    } else {
+                        od["add_relic"] = py::none();
+                    }
+                    od["lose_relic_id"] = (spec.lose_relic != RelicId::INVALID)
+                        ? static_cast<int>(spec.lose_relic) : -1;
+                    od["lose_potion_slot"] = spec.lose_potion_slot;
+                    od["random_relic_prob"] = spec.random_relic_prob;
+                    od["random_relic_tier"] = spec.random_relic_tier;
+                    od["random_curse_prob"] = spec.random_curse_prob;
+                    od["card_reward_count"] = spec.card_reward_count;
+                    od["card_reward_rare"] = spec.card_reward_rare;
+                    od["card_reward_colorless"] = spec.card_reward_colorless;
+                    od["potion_reward_count"] = spec.potion_reward_count;
+                    od["starts_combat"] = spec.starts_combat;
+                    od["combat_risk"] = spec.combat_risk;
+                    od["is_portal_to_boss"] = spec.is_portal_to_boss;
+                    od["is_repeatable"] = spec.is_repeatable;
+                    od["is_leave"] = spec.is_leave;
+                    optList.append(std::move(od));
+                }
+                ev["options"] = std::move(optList);
+                d["event"] = std::move(ev);
             }
         }
 

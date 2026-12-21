@@ -1769,6 +1769,190 @@ def test_comm_battle_neural_reranking_with_afterstates() -> None:
     assert any("NN終了HP" in c.reason for c in adv.candidates[:5])
 
 
+def test_structured_neow_and_events_sim_and_real() -> None:
+    """Sim(C++)とReal(CommunicationMod)の両方でネオー・イベントが構造化され、NN Afterstateと汎用評価が機能すること。"""
+    from spire_ai.afterstate import build_sim_macro_afterstate
+    from spire_ai.env import SpireEnvironment
+
+    # 1. C++ Sim Floor 0 (Neow): 4択が構造化出力され、ラベルが具体化されていること
+    env = SpireEnvironment(character="IRONCLAD", seed=4019, ascension=20)
+    st = env.get_state()
+    acts = env.get_legal_actions()
+    assert st["screen_state"] == "EVENT_SCREEN"
+    assert st["event"]["event_key"] == "NEOW"
+    assert len(st["event"]["options"]) == 4
+    assert all(a.label.startswith("Neow #") for a in acts)
+    # 少なくとも1つの決定論的選択肢（100g / Remove / Upgrade / MaxHP / Lament 等）または構造化辞書が存在すること
+    det_afters = [build_sim_macro_afterstate(st, a) for a in acts]
+    assert len(det_afters) == 4
+
+    model = SpireOracleNet(OracleModelConfig())
+    evaluator = OracleEvaluator(model=model, device="cpu")
+    advisor = CommAdvisor(evaluator=evaluator, target_heart=True, use_cpp_search=True)
+
+    base_deck = (
+        [{"id": "AscendersBane", "name": "Ascender's Bane", "upgrades": 0}]
+        + [{"id": "Strike_R", "name": "Strike", "upgrades": 0}] * 4
+        + [{"id": "Defend_R", "name": "Defend", "upgrades": 0}] * 4
+        + [{"id": "Bash", "name": "Bash", "upgrades": 0}]
+    )
+
+    # 2. A20 霊廟 (The Mausoleum): Omamori 無しなら確定 Writhe を回避(CHOOSE 1)、Omamori 有りなら開封(CHOOSE 0)
+    mausoleum_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose"],
+        "game_state": {
+            "act": 2, "floor": 21, "ascension_level": 20, "current_hp": 62, "max_hp": 75, "gold": 150,
+            "room_type": "EventRoom", "screen_type": "EVENT",
+            "choice_list": ["棺を開ける", "立ち去る"],
+            "screen_state": {
+                "event_id": "The Mausoleum",
+                "options": [
+                    {"choice_index": 0, "disabled": False, "text": "[棺を開ける] レリックを1つ得る。 #r100% : #r呪われる - #r苦悶 。"},
+                    {"choice_index": 1, "disabled": False, "text": "[立ち去る] 何もしない。"},
+                ],
+            },
+            "keys": {},
+            "deck": base_deck,
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [],
+        },
+    }
+    adv_m_no_oma = advisor.advise(mausoleum_msg)
+    assert adv_m_no_oma.best_command == "CHOOSE 1"
+
+    mausoleum_msg["game_state"]["relics"].append({"id": "Omamori", "name": "お守り", "counter": 2})
+    adv_m_with_oma = advisor.advise(mausoleum_msg)
+    assert adv_m_with_oma.best_command == "CHOOSE 0"
+
+    # 3. 仮面強盗団 (Masked Bandits): HP十分 & 224G 所持なら全額没収(CHOOSE 0)ではなく戦闘(CHOOSE 1)を選ぶこと
+    bandits_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose"],
+        "game_state": {
+            "act": 2, "floor": 25, "ascension_level": 20, "current_hp": 75, "max_hp": 75, "gold": 224,
+            "room_type": "EventRoom", "screen_type": "EVENT",
+            "choice_list": ["支払う", "戦う！"],
+            "screen_state": {
+                "event_id": "Masked Bandits",
+                "options": [
+                    {"choice_index": 0, "disabled": False, "text": "[支払う] #r所持金をすべて失う 。"},
+                    {"choice_index": 1, "disabled": False, "text": "[戦う！]"},
+                ],
+            },
+            "keys": {},
+            "deck": base_deck,
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [],
+        },
+    }
+    adv_bandits = advisor.advise(bandits_msg)
+    assert adv_bandits.best_command == "CHOOSE 1"
+
+    # 4. 古代の記述 (Back to Basics): 未強化初期札が8枚残っていれば全強化(CHOOSE 1)を選び、NN Afterstateが評価されること
+    ancient_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose"],
+        "game_state": {
+            "act": 2, "floor": 19, "ascension_level": 20, "current_hp": 65, "max_hp": 75, "gold": 120,
+            "room_type": "EventRoom", "screen_type": "EVENT",
+            "choice_list": ["優雅", "質素"],
+            "screen_state": {
+                "event_id": "Back to Basics",
+                "options": [
+                    {"choice_index": 0, "disabled": False, "text": "[優雅] カードを1枚削除する。"},
+                    {"choice_index": 1, "disabled": False, "text": "[質素] #gすべてのストライクと防御をアップグレードする 。"},
+                ],
+            },
+            "keys": {},
+            "deck": base_deck,
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [],
+        },
+    }
+    adv_ancient = advisor.advise(ancient_msg)
+    assert adv_ancient.best_command == "CHOOSE 1"
+    assert "NN勝率" in adv_ancient.candidates[0].reason
+
+    # 5. 物知りな頭蓋骨 (Knowing Skull): 低HP時は反復自傷せず退出(CHOOSE 3)を選ぶこと
+    skull_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose"],
+        "game_state": {
+            "act": 2, "floor": 22, "ascension_level": 20, "current_hp": 29, "max_hp": 75, "gold": 180,
+            "room_type": "EventRoom", "screen_type": "EVENT",
+            "choice_list": ["富？", "成功？", "元気付け？", "どうやって出る？"],
+            "screen_state": {
+                "event_id": "Knowing Skull",
+                "options": [
+                    {"choice_index": 0, "disabled": False, "text": "[富？] 90ゴールドを得る。HPを8失う。"},
+                    {"choice_index": 1, "disabled": False, "text": "[成功？] 無色カードを1枚得る。HPを7失う。"},
+                    {"choice_index": 2, "disabled": False, "text": "[元気付け？] ポーションを1つ得る。HPを7失う。"},
+                    {"choice_index": 3, "disabled": False, "text": "[どうやって出る？] HPを6失う。"},
+                ],
+            },
+            "keys": {},
+            "deck": base_deck,
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [],
+        },
+    }
+    adv_skull = advisor.advise(skull_msg)
+    assert adv_skull.best_command == "CHOOSE 3"
+
+
+def test_zero_energy_whirlwind_pruning_and_pyramid_wound_handling() -> None:
+    """エナジー0でのXコスト空撃ちが除外され、Runic Pyramid所持時にTrue Grit+がWound廃棄を優先すること。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=1)
+
+    msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "end"],
+        "game_state": {
+            "act": 4, "floor": 56, "ascension_level": 20, "current_hp": 45, "max_hp": 80, "gold": 50,
+            "room_type": "MonsterRoomBoss", "screen_type": "NONE", "keys": {},
+            "deck": [],
+            "relics": [{"id": "Runic Pyramid", "name": "Runic Pyramid", "counter": -1}],
+            "potions": [],
+            "combat_state": {
+                "turn": 3,
+                "player": {
+                    "current_hp": 45, "max_hp": 80, "energy": 0, "block": 10,
+                    "powers": [{"id": "Corruption", "amount": 1}],
+                },
+                "hand": [
+                    {"id": "Defend_R", "name": "防御+", "upgrades": 1, "cost": 0, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Wound", "name": "負傷", "upgrades": 0, "cost": -2, "is_playable": False, "has_target": False, "type": "STATUS"},
+                    {"id": "True Grit", "name": "不屈の闘志+", "upgrades": 1, "cost": 0, "is_playable": True, "has_target": False, "type": "SKILL"},
+                    {"id": "Whirlwind", "name": "旋風刃", "upgrades": 0, "cost": -1, "is_playable": True, "has_target": False, "type": "ATTACK"},
+                ],
+                "draw_pile": [{"id": "Strike_R", "name": "Strike", "upgrades": 0, "cost": 1}] * 5,
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "CorruptHeart", "name": "腐敗の心臓", "current_hp": 500, "max_hp": 800, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "BUFF", "move_base_damage": -1, "move_hits": 0,
+                        "powers": [{"id": "Invincible", "amount": 200}],
+                    }
+                ],
+            },
+        },
+    }
+    adv = advisor.advise(msg)
+    # エナジー0のWhirlwind(PLAY 4)は候補から除外されていること
+    assert all(c.command != "PLAY 4" for c in adv.candidates)
+    # True Grit+ (PLAY 3) を使って手札のWoundを掃除しつつブロックを得る読み筋にEXHAUST_ONE (1)が含まれること
+    top_tg = next(c for c in adv.candidates if c.command == "PLAY 3")
+    assert any("EXHAUST_ONE (1)" in step for step in top_tg.pv)
+
+
+
 
 
 
