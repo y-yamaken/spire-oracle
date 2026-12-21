@@ -19,8 +19,10 @@ class AgentConfig:
     """ハイブリッドエージェントの探索・戦略設定。"""
 
     determinizations: int = 8
+    elite_determinizations: int | None = None
     boss_determinizations: int = 12
     lookahead_turns: int = 1
+    elite_lookahead_turns: int | None = None
     boss_lookahead_turns: int = 2
     intra_turn_beam: int = 16
     inter_turn_beam: int = 4
@@ -87,16 +89,22 @@ class HybridSpireAgent:
         t0 = time.perf_counter()
 
         if env.is_in_battle:
-            state = env.get_state() if self.config.record_trace else None
-            is_boss = False
-            if state is not None:
-                is_boss = bool(state["battle"]["is_boss"])
-            else:
-                # 簡易ボス判定（Floor 16, 33, 50, 51, 56）
-                is_boss = env.floor_num in (16, 33, 50, 51, 56)
+            state = env.get_state()
+            is_boss = bool(state["battle"]["is_boss"])
+            is_elite = bool(state["battle"]["is_elite"])
 
-            det = self.config.boss_determinizations if is_boss else self.config.determinizations
-            look = self.config.boss_lookahead_turns if is_boss else self.config.lookahead_turns
+            e_det = (
+                self.config.elite_determinizations
+                if self.config.elite_determinizations is not None
+                else max(self.config.determinizations, min(self.config.boss_determinizations, 8))
+            )
+            e_look = (
+                self.config.elite_lookahead_turns
+                if self.config.elite_lookahead_turns is not None
+                else max(self.config.lookahead_turns, min(self.config.boss_lookahead_turns, 2))
+            )
+            det = self.config.boss_determinizations if is_boss else (e_det if is_elite else self.config.determinizations)
+            look = self.config.boss_lookahead_turns if is_boss else (e_look if is_elite else self.config.lookahead_turns)
 
             search_out: CombatSearchOutput = env.search_battle(
                 determinizations=det,

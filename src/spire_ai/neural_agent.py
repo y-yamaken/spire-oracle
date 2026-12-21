@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import time
 from typing import Any
 
+from spire_ai.afterstate import build_sim_macro_afterstate
 from spire_ai.agent import AgentConfig, DecisionRecord, HybridSpireAgent, RunSummary
 from spire_ai.env import CombatSearchOutput, SpireEnvironment
 from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
@@ -19,8 +20,9 @@ from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
 class OracleHybridConfig(AgentConfig):
     """NN ハイブリッドエージェントの追加設定。"""
 
-    nn_macro_weight: float = 0.65   # マクロ判断における NN Afterstate 価値の重み (0.0..1.0)
-    nn_battle_bonus: float = 25.0   # 戦闘 Top-K 候補の NN 盤面評価ブレンド係数
+    nn_macro_weight: float = 0.65   # マクロ判断（カード・ショップ・焚き火等）における NN Afterstate 価値の重み (0.0..1.0)
+    nn_map_weight: float = 0.0      # マップルート選択における NN 価値の補助重み（基本は DP 先読み主導）
+    nn_battle_bonus: float = 0.0    # 戦闘 Top-K 候補の NN 盤面評価ブレンド係数（既定0.0=分布ズレ防止）
     nn_battle_top_k: int = 3        # 戦闘で NN 再評価を行う上位候補数
 
 
@@ -53,14 +55,21 @@ class OracleHybridAgent(HybridSpireAgent):
         step_seed: int,
         t0: float,
     ) -> tuple[int, DecisionRecord | None]:
-        state = env.get_state() if self.oracle_config.record_trace else None
-        is_boss = (
-            bool(state["battle"]["is_boss"])
-            if state is not None
-            else (env.floor_num in (16, 33, 50, 51, 56))
+        state = env.get_state()
+        is_boss = bool(state["battle"]["is_boss"])
+        is_elite = bool(state["battle"]["is_elite"])
+        e_det = (
+            self.oracle_config.elite_determinizations
+            if self.oracle_config.elite_determinizations is not None
+            else max(self.oracle_config.determinizations, min(self.oracle_config.boss_determinizations, 8))
         )
-        det = self.oracle_config.boss_determinizations if is_boss else self.oracle_config.determinizations
-        look = self.oracle_config.boss_lookahead_turns if is_boss else self.oracle_config.lookahead_turns
+        e_look = (
+            self.oracle_config.elite_lookahead_turns
+            if self.oracle_config.elite_lookahead_turns is not None
+            else max(self.oracle_config.lookahead_turns, min(self.oracle_config.boss_lookahead_turns, 2))
+        )
+        det = self.oracle_config.boss_determinizations if is_boss else (e_det if is_elite else self.oracle_config.determinizations)
+        look = self.oracle_config.boss_lookahead_turns if is_boss else (e_look if is_elite else self.oracle_config.lookahead_turns)
 
         search_out: CombatSearchOutput = env.search_battle(
             determinizations=det,
@@ -229,35 +238,64 @@ class OracleHybridAgent(HybridSpireAgent):
                 )
                 return chosen_idx, rec
 
-        # 現在状態 + 全合法手の Afterstate（1手後状態）を一括バッチ推論
-        states_to_eval: list[dict[str, Any]] = [state]
-        terminal_overrides: list[OraclePrediction | None] = [None]
-        for a in actions:
-            sim = env.clone()
-            sim.step(a.index)
-            if sim.is_done:
-                if sim.outcome == "VICTORY":
-                    terminal_overrides.append(OraclePrediction(1.0, 56.0, 1.0))
-                else:
-                    terminal_overrides.append(OraclePrediction(0.0, float(sim.floor_num), 0.0))
-                states_to_eval.append(state)  # ダミー（上書きされる）
-            else:
-                terminal_overrides.append(None)
-                states_to_eval.append(sim.get_state())
+        # ヒューリスティックのみモード、または NN 非対象画面の早期リターン準備
+        is_map_screen = (screen == "MAP_SCREEN")
+        w_nn = self.oracle_config.nn_map_weight if is_map_screen else self.oracle_config.nn_macro_weight
+        allow_map = is_map_screen and (w_nn > 0.0) and bool(
+            getattr(getattr(self.evaluator, "encoder", None), "supports_map_features", False)
+        )
+        after_map: dict[int, dict[str, Any]] = {}
+        if w_nn > 0.0:
+            for a in actions:
+                aft = build_sim_macro_afterstate(state, a, allow_map_afterstate=allow_map)
+                if aft is not None:
+                    after_map[a.index] = aft
 
+        if w_nn <= 0.0 or not after_map:
+            best_h = heur_decision.candidates[0]
+            if not self.oracle_config.record_trace:
+                return best_h.action_index, None
+            rec = DecisionRecord(
+                step=env.steps,
+                act=env.act,
+                floor_num=env.floor_num,
+                cur_hp=env.cur_hp,
+                max_hp=env.max_hp,
+                gold=env.gold,
+                phase=screen,
+                turn=0,
+                chosen_index=best_h.action_index,
+                chosen_label=best_h.label,
+                reason=best_h.reason,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                candidates=[
+                    {
+                        "action_index": c.action_index,
+                        "label": c.label,
+                        "score": round(c.score, 2),
+                        "reason": c.reason,
+                    }
+                    for c in heur_decision.candidates[: self.oracle_config.trace_top_k]
+                ],
+            )
+            return best_h.action_index, rec
+
+        # 現在状態 + 決定論的 Afterstate（乱数リークなし）を一括バッチ推論
+        ordered_indices = list(after_map.keys())
+        states_to_eval: list[dict[str, Any]] = [state] + [after_map[idx] for idx in ordered_indices]
         preds = self.evaluator.evaluate_states(states_to_eval)
         base_pred = preds[0]
+        pred_by_action = {idx: p for idx, p in zip(ordered_indices, preds[1:])}
 
         # ヒューリスティックを 0..100 に正規化して NN の combined_value (0..100) とブレンド
         h_scores = [heur_map[a.index].score for a in actions]
         h_min, h_max = min(h_scores), max(h_scores)
         h_span = max(1e-6, h_max - h_min)
 
-        w_nn = self.oracle_config.nn_macro_weight
         blended: list[tuple[float, int, str, str]] = []
 
-        for idx_i, a in enumerate(actions):
-            pred = terminal_overrides[idx_i + 1] or preds[idx_i + 1]
+        for a in actions:
+            pred = pred_by_action.get(a.index, base_pred)
             hc = heur_map[a.index]
             h_norm = ((hc.score - h_min) / h_span) * 100.0 if h_span > 1e-5 else 50.0
 

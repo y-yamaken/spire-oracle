@@ -14,6 +14,7 @@ import random
 import time
 from typing import Any
 
+from spire_ai.afterstate import build_sim_macro_afterstate
 from spire_ai.env import SpireEnvironment
 from spire_ai.macro import MacroStrategy
 from spire_ai.nn.encoder import EncodedState, StateEncoder
@@ -30,13 +31,17 @@ class SelfPlayConfig:
     ascension_schedule: tuple[int, ...] = (0, 0, 5, 10, 15, 20)
     heart_on_a20: bool = True
     nn_macro_weight: float = 0.65
-    nn_battle_bonus: float = 25.0    # 戦闘 Top-K 接戦時の NN 再ランキング係数
+    nn_map_weight: float = 0.0      # マップ選択での NN 補助重み（0.0=DP先読み専任）
+    nn_battle_bonus: float = 0.0     # 戦闘 Top-K 接戦時の NN 再ランキング係数（既定0.0=分布ズレ防止）
     nn_battle_top_k: int = 4         # 戦闘 NN 再評価の最大候補数
     macro_temperature: float = 8.0   # Top-K ボルツマン探索温度（0 で貪欲）
     macro_top_k: int = 3             # 探索対象とする上位候補数
     det: int = 3                     # 収集時の戦闘決定化ワールド数
+    elite_det: int = 4
     boss_det: int = 5
     lookahead: int = 1
+    elite_lookahead: int = 2
+    boss_lookahead: int = 2
     intra_beam: int = 16
     inter_beam: int = 3
 
@@ -74,6 +79,7 @@ def _score_macro_with_oracle(
     macro: MacroStrategy,
     evaluator: OracleEvaluator | None,
     nn_weight: float,
+    nn_map_weight: float = 0.0,
 ) -> list[tuple[float, int]]:
     """非戦闘画面の合法手を (スコア, action_index) の降順リストで返す。"""
     actions = env.get_legal_actions()
@@ -85,7 +91,19 @@ def _score_macro_with_oracle(
     if state.get("screen_state") == "REWARDS" and heur.candidates[0].score >= 240.0:
         return [(heur.candidates[0].score, heur.candidates[0].action_index)]
 
-    if evaluator is None or nn_weight <= 0.0:
+    is_map = (state.get("screen_state") == "MAP_SCREEN")
+    eff_weight = nn_map_weight if is_map else nn_weight
+    if evaluator is None or eff_weight <= 0.0:
+        return [(c.score, c.action_index) for c in heur.candidates]
+
+    allow_map = is_map and bool(getattr(getattr(evaluator, "encoder", None), "supports_map_features", False))
+    after_map: dict[int, dict[str, Any]] = {}
+    for a in actions:
+        aft = build_sim_macro_afterstate(state, a, allow_map_afterstate=allow_map)
+        if aft is not None:
+            after_map[a.index] = aft
+
+    if not after_map:
         return [(c.score, c.action_index) for c in heur.candidates]
 
     heur_map = {c.action_index: c.score for c in heur.candidates}
@@ -93,27 +111,17 @@ def _score_macro_with_oracle(
     h_min, h_max = min(h_vals), max(h_vals)
     h_span = max(1e-6, h_max - h_min)
 
-    states_to_eval: list[dict[str, Any]] = []
-    overrides: list[OraclePrediction | None] = []
-    for a in actions:
-        sim = env.clone()
-        sim.step(a.index)
-        if sim.is_done:
-            if sim.outcome == "VICTORY":
-                overrides.append(OraclePrediction(1.0, 56.0, 1.0))
-            else:
-                overrides.append(OraclePrediction(0.0, float(sim.floor_num), 0.0))
-            states_to_eval.append(state)
-        else:
-            overrides.append(None)
-            states_to_eval.append(sim.get_state())
-
+    ordered_indices = list(after_map.keys())
+    states_to_eval: list[dict[str, Any]] = [state] + [after_map[idx] for idx in ordered_indices]
     preds = evaluator.evaluate_states(states_to_eval)
+    base_pred = preds[0]
+    pred_by_action = {idx: p for idx, p in zip(ordered_indices, preds[1:])}
+
     scored: list[tuple[float, int]] = []
-    for a, pred, ov in zip(actions, preds, overrides):
-        p = ov or pred
+    for a in actions:
+        p = pred_by_action.get(a.index, base_pred)
         h_norm = ((heur_map[a.index] - h_min) / h_span) * 100.0 if h_span > 1e-5 else 50.0
-        total = nn_weight * p.combined_value + (1.0 - nn_weight) * h_norm
+        total = eff_weight * p.combined_value + (1.0 - eff_weight) * h_norm
         scored.append((total, a.index))
 
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -130,7 +138,8 @@ def _play_one_self_play_run(
 ) -> tuple[list[EncodedState], list[float], list[float], list[float], list[float], list[int], dict[str, Any]]:
     env = SpireEnvironment(character="IRONCLAD", seed=seed, ascension=ascension)
     macro = MacroStrategy(target_heart=target_heart)
-    encoder = StateEncoder()
+    enc_ver = int(getattr(getattr(evaluator, "encoder", None), "version", 3))
+    encoder = StateEncoder(version=enc_ver)
     rng = random.Random(seed * 7919 + run_id)
 
     samples: list[EncodedState] = []
@@ -155,18 +164,21 @@ def _play_one_self_play_run(
             last_battle_turn = -1
 
         if in_battle:
+            b_state = env.get_state()
             if env.turn != last_battle_turn:
-                state = env.get_state()
-                samples.append(encoder.encode(state))
+                samples.append(encoder.encode(b_state))
                 battle_indices.append(len(samples) - 1)
                 target_battle_hp.append(0.0)
                 battle_mask.append(1.0)
                 last_battle_turn = env.turn
 
-            is_boss = env.floor_num in (16, 33, 50, 51, 56)
+            is_boss = bool(b_state["battle"]["is_boss"])
+            is_elite = bool(b_state["battle"]["is_elite"])
+            cur_det = cfg.boss_det if is_boss else (max(cfg.det, cfg.elite_det) if is_elite else cfg.det)
+            cur_look = cfg.boss_lookahead if is_boss else (max(cfg.lookahead, cfg.elite_lookahead) if is_elite else cfg.lookahead)
             search_out = env.search_battle(
-                determinizations=cfg.boss_det if is_boss else cfg.det,
-                lookahead_turns=cfg.lookahead,
+                determinizations=cur_det,
+                lookahead_turns=cur_look,
                 intra_turn_beam=cfg.intra_beam,
                 inter_turn_beam=cfg.inter_beam,
                 max_actions_per_turn=12,
@@ -218,6 +230,7 @@ def _play_one_self_play_run(
                 macro=macro,
                 evaluator=evaluator,
                 nn_weight=cfg.nn_macro_weight,
+                nn_map_weight=cfg.nn_map_weight,
             )
             action_idx = _sample_softmax_topk(
                 scored,

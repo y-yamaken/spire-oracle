@@ -164,7 +164,7 @@ static std::string describeGameAction(const GameContext &gc, const search::GameA
                     break;
                 }
                 case RT::KEY:
-                    oss << "Take Key";
+                    oss << (r.sapphireKey ? "Take Key (Sapphire)" : "Take Key (Emerald)");
                     break;
                 case RT::SKIP:
                     oss << "Proceed / Skip Rewards";
@@ -510,6 +510,21 @@ public:
                 handList.append(encodeCardInst(bc.cards.hand[i]));
             }
             b["hand"] = handList;
+            py::list drawList;
+            for (const auto &c : bc.cards.drawPile) {
+                drawList.append(encodeCardInst(c));
+            }
+            b["draw_pile"] = drawList;
+            py::list discardList;
+            for (const auto &c : bc.cards.discardPile) {
+                discardList.append(encodeCardInst(c));
+            }
+            b["discard_pile"] = discardList;
+            py::list exhaustList;
+            for (const auto &c : bc.cards.exhaustPile) {
+                exhaustList.append(encodeCardInst(c));
+            }
+            b["exhaust_pile"] = exhaustList;
             b["draw_pile_size"] = static_cast<int>(bc.cards.drawPile.size());
             b["discard_pile_size"] = static_cast<int>(bc.cards.discardPile.size());
             b["exhaust_pile_size"] = static_cast<int>(bc.cards.exhaustPile.size());
@@ -600,16 +615,40 @@ public:
                 }
                 rw["card_rewards"] = cardRewards;
                 py::list relics;
+                py::list relicObjs;
                 for (int i = 0; i < r.relicCount; ++i) {
                     relics.append(getRelicName(r.relics[i]));
+                    py::dict ro;
+                    ro["id"] = static_cast<int>(r.relics[i]);
+                    ro["name"] = getRelicName(r.relics[i]);
+                    relicObjs.append(ro);
                 }
                 rw["relics"] = relics;
+                rw["relic_objs"] = relicObjs;
                 py::list potions;
+                py::list potionObjs;
                 for (int i = 0; i < r.potionCount; ++i) {
                     potions.append(getPotionName(r.potions[i]));
+                    py::dict po;
+                    po["id"] = static_cast<int>(r.potions[i]);
+                    po["name"] = getPotionName(r.potions[i]);
+                    potionObjs.append(po);
                 }
                 rw["potions"] = potions;
+                rw["potion_objs"] = potionObjs;
                 d["rewards"] = rw;
+            } else if (gc.screenState == ScreenState::BOSS_RELIC_REWARDS) {
+                py::list brelics;
+                for (int i = 0; i < 3; ++i) {
+                    if (gc.info.bossRelics[i] != RelicId::INVALID) {
+                        py::dict rd;
+                        rd["idx"] = i;
+                        rd["id"] = static_cast<int>(gc.info.bossRelics[i]);
+                        rd["name"] = getRelicName(gc.info.bossRelics[i]);
+                        brelics.append(rd);
+                    }
+                }
+                d["boss_relics"] = brelics;
             } else if (gc.screenState == ScreenState::CARD_SELECT) {
                 py::dict cs;
                 cs["select_type"] = cardSelectTypeToString(gc.info.selectScreenType);
@@ -621,6 +660,8 @@ public:
                     cd["id"] = static_cast<int>(c.id);
                     cd["name"] = c.getName();
                     cd["upgraded"] = c.isUpgraded();
+                    cd["type"] = static_cast<int>(c.getType());
+                    cd["rarity"] = static_cast<int>(c.getRarity());
                     cards.append(cd);
                 }
                 cs["cards"] = cards;
@@ -634,8 +675,11 @@ public:
                     if (s.cardPrice(i) != -1) {
                         py::dict cd;
                         cd["idx"] = i;
+                        cd["id"] = static_cast<int>(s.cards[i].id);
                         cd["name"] = s.cards[i].getName();
                         cd["upgraded"] = s.cards[i].isUpgraded();
+                        cd["type"] = static_cast<int>(s.cards[i].getType());
+                        cd["rarity"] = static_cast<int>(s.cards[i].getRarity());
                         cd["price"] = s.cardPrice(i);
                         cards.append(cd);
                     }
@@ -646,12 +690,25 @@ public:
                     if (s.relicPrice(i) != -1) {
                         py::dict rd;
                         rd["idx"] = i;
+                        rd["id"] = static_cast<int>(s.relics[i]);
                         rd["name"] = getRelicName(s.relics[i]);
                         rd["price"] = s.relicPrice(i);
                         relics.append(rd);
                     }
                 }
                 sh["relics"] = relics;
+                py::list shopPots;
+                for (int i = 0; i < 3; ++i) {
+                    if (s.potionPrice(i) != -1) {
+                        py::dict pd;
+                        pd["idx"] = i;
+                        pd["id"] = static_cast<int>(s.potions[i]);
+                        pd["name"] = getPotionName(s.potions[i]);
+                        pd["price"] = s.potionPrice(i);
+                        shopPots.append(pd);
+                    }
+                }
+                sh["potions"] = shopPots;
                 d["shop"] = sh;
             } else if (gc.screenState == ScreenState::EVENT_SCREEN) {
                 py::dict ev;
@@ -779,6 +836,21 @@ static py::dict encodeBattleDictPy(
         handList.append(encodeCardInst(bc.cards.hand[i]));
     }
     b["hand"] = handList;
+    py::list drawList;
+    for (const auto &c : bc.cards.drawPile) {
+        drawList.append(encodeCardInst(c));
+    }
+    b["draw_pile"] = drawList;
+    py::list discardList;
+    for (const auto &c : bc.cards.discardPile) {
+        discardList.append(encodeCardInst(c));
+    }
+    b["discard_pile"] = discardList;
+    py::list exhaustList;
+    for (const auto &c : bc.cards.exhaustPile) {
+        exhaustList.append(encodeCardInst(c));
+    }
+    b["exhaust_pile"] = exhaustList;
     b["draw_pile_size"] = static_cast<int>(bc.cards.drawPile.size());
     b["discard_pile_size"] = static_cast<int>(bc.cards.discardPile.size());
     b["exhaust_pile_size"] = static_cast<int>(bc.cards.exhaustPile.size());
@@ -1029,6 +1101,26 @@ PYBIND11_MODULE(spire_core, m) {
         const auto mid = spire::resolveMonsterId(raw);
         return mid == sts::MonsterId::INVALID ? -1 : static_cast<int>(mid);
     }, py::arg("raw_id"), "CommunicationMod モンスター ID 文字列を sts::MonsterId 整数値へ変換する（未知は -1）");
+
+    m.def("resolve_potion_id", [](const std::string &raw) -> int {
+        const auto pid = spire::resolvePotionId(raw);
+        return (pid == sts::Potion::INVALID || pid == sts::Potion::EMPTY_POTION_SLOT) ? 0 : static_cast<int>(pid);
+    }, py::arg("raw_id"), "CommunicationMod ポーション ID 文字列を sts::Potion 整数値へ変換する（空き・未知は 0）");
+
+    m.def("resolve_boss_id", [](const std::string &raw) -> int {
+        using ME = sts::MonsterEncounter;
+        if (raw == "The Guardian" || raw == "Guardian") return static_cast<int>(ME::THE_GUARDIAN);
+        if (raw == "Hexaghost") return static_cast<int>(ME::HEXAGHOST);
+        if (raw == "Slime Boss" || raw == "SlimeBoss") return static_cast<int>(ME::SLIME_BOSS);
+        if (raw == "Automaton" || raw == "Bronze Automaton" || raw == "BronzeAutomaton") return static_cast<int>(ME::AUTOMATON);
+        if (raw == "Collector" || raw == "The Collector") return static_cast<int>(ME::COLLECTOR);
+        if (raw == "Champ" || raw == "The Champ") return static_cast<int>(ME::CHAMP);
+        if (raw == "Awakened One" || raw == "AwakenedOne") return static_cast<int>(ME::AWAKENED_ONE);
+        if (raw == "Time Eater" || raw == "TimeEater") return static_cast<int>(ME::TIME_EATER);
+        if (raw == "Donu and Deca" || raw == "DonuAndDeca") return static_cast<int>(ME::DONU_AND_DECA);
+        if (raw == "The Heart" || raw == "Corrupt Heart" || raw == "CorruptHeart") return static_cast<int>(ME::THE_HEART);
+        return 0;
+    }, py::arg("raw_name"), "CommunicationMod の act_boss 名を sts::MonsterEncounter 整数値へ変換する");
 
     py::class_<spire::ActionInfo>(m, "ActionInfo")
         .def_readonly("index", &spire::ActionInfo::index)

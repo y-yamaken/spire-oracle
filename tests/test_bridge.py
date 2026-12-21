@@ -898,7 +898,7 @@ def test_comm_vocab_ids_match_simulator_and_full_afterstate_nn() -> None:
     assert parsed_state["deck"][1]["id"] == sim_defend_id
     assert parsed_state["deck"][2]["id"] == sim_bash_id
     assert parsed_state["relics"][0]["id"] == sim_bb_id
-    assert parsed_state["boss_id"] == spire_core.resolve_monster_id("Hexaghost")
+    assert parsed_state["boss_id"] == spire_core.resolve_boss_id("Hexaghost")
 
     # 2. GRID (鍛冶) でも NN Afterstate 評価が動作すること
     net = SpireOracleNet(OracleModelConfig(d_model=64, nhead=4, num_layers=2, dim_feedforward=128))
@@ -1726,7 +1726,7 @@ def test_comm_battle_neural_reranking_with_afterstates() -> None:
     """実機戦闘スナップショットでも C++ 1手後盤面生成 + SpireOracleNet 再ランキングが動作すること。"""
     model = SpireOracleNet(OracleModelConfig())
     evaluator = OracleEvaluator(model=model, device="cpu")
-    advisor = CommAdvisor(evaluator=evaluator, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=1)
+    advisor = CommAdvisor(evaluator=evaluator, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=1, nn_battle_bonus=25.0)
 
     battle_msg = {
         "in_game": True,

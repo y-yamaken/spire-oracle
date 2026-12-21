@@ -1,8 +1,9 @@
-"""ディスク永続化対応の世代別スライディング・リプレイバッファ。
+"""ディスク永続化対応の世代別スライディング＋勝利・高到達優先リプレイバッファ。
 
 各世代の自己対戦データ (.npz) をディレクトリに保存し、
-直近 max_generations 世代・最大 max_samples サンプルを結合して学習用配列を返す。
-中断・再起動（クラウド GPU のスポット中断含む）後もそのまま再開できる。
+直近 max_generations 世代の通常シャードに加えて、過去世代で発生した貴重な
+「勝利ラン」および「高到達ラン（Act 2 ボス F33 以上）」を elite_pool.npz に永続保持する。
+これにより A20H カリキュラム後半で序盤敗北サンプルが増えても、成功軌跡が押し出されず濃密に学習できる。
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import numpy as np
 from spire_ai.nn.encoder import EncodedState, StateEncoder
 
 
-BUFFER_KEYS = (
+BASE_BUFFER_KEYS = (
     "global_feats",
     "card_ids",
     "card_zones",
@@ -34,23 +35,39 @@ BUFFER_KEYS = (
     "run_id",
 )
 
+V3_EXTRA_KEYS = (
+    "boss_id",
+    "potion_ids",
+    "potion_feats",
+    "potion_mask",
+)
+
+BUFFER_KEYS = BASE_BUFFER_KEYS
+
 
 class ReplayBuffer:
-    """世代ごとの .npz シャードを管理する永続リプレイバッファ。"""
+    """世代ごとの .npz シャード＋勝利・高到達エリートプールを管理する永続リプレイバッファ。"""
 
     def __init__(
         self,
         buffer_dir: str | Path,
         max_generations: int = 8,
-        max_samples: int = 250_000,
+        max_samples: int = 320_000,
+        max_elite_samples: int = 120_000,
+        elite_floor_threshold: float = 33.0,
     ) -> None:
         self.buffer_dir = Path(buffer_dir)
         self.buffer_dir.mkdir(parents=True, exist_ok=True)
         self.max_generations = max_generations
         self.max_samples = max_samples
+        self.max_elite_samples = max_elite_samples
+        self.elite_floor_threshold = elite_floor_threshold
 
     def shard_path(self, iteration: int) -> Path:
         return self.buffer_dir / f"gen_{iteration:04d}.npz"
+
+    def elite_pool_path(self) -> Path:
+        return self.buffer_dir / "elite_pool.npz"
 
     def list_shards(self) -> list[Path]:
         return sorted(self.buffer_dir.glob("gen_*.npz"))
@@ -65,59 +82,138 @@ class ReplayBuffer:
         battle_mask: list[float],
         run_ids: list[int],
     ) -> Path:
-        """1 世代分の収集データを圧縮 .npz シャードとして保存する。"""
+        """1 世代分の収集データを圧縮 .npz シャードとして保存し、勝利・高到達ランをエリートプールへ追記する。"""
         batch = StateEncoder.collate(samples)
-        # run_id が世代間で衝突しないよう世代オフセットを付与
         offset = iteration * 100_000
         global_run_ids = np.asarray([offset + r for r in run_ids], dtype=np.int64)
 
-        out = self.shard_path(iteration)
-        np.savez_compressed(
-            out,
+        payload: dict[str, np.ndarray] = {
             **batch,
-            target_win=np.asarray(target_win, dtype=np.float32),
-            target_floor=np.asarray(target_floor, dtype=np.float32),
-            target_battle_hp=np.asarray(target_battle_hp, dtype=np.float32),
-            battle_mask=np.asarray(battle_mask, dtype=np.float32),
-            run_id=global_run_ids,
-        )
+            "target_win": np.asarray(target_win, dtype=np.float32),
+            "target_floor": np.asarray(target_floor, dtype=np.float32),
+            "target_battle_hp": np.asarray(target_battle_hp, dtype=np.float32),
+            "battle_mask": np.asarray(battle_mask, dtype=np.float32),
+            "run_id": global_run_ids,
+        }
+
+        out = self.shard_path(iteration)
+        np.savez_compressed(out, **payload)
+        self._update_elite_pool(payload)
         return out
 
+    def _update_elite_pool(self, payload: dict[str, np.ndarray]) -> None:
+        """勝利ランまたは到達フロア閾値以上のランをエリートプールへ永続保存する。"""
+        if self.max_elite_samples <= 0:
+            return
+        win_arr = payload["target_win"]
+        fl_arr = payload["target_floor"] * 56.0
+        elite_mask = (win_arr >= 0.5) | (fl_arr >= self.elite_floor_threshold)
+        if not np.any(elite_mask):
+            return
+
+        new_elite = {k: v[elite_mask] for k, v in payload.items()}
+        pool_path = self.elite_pool_path()
+
+        if pool_path.exists():
+            with np.load(pool_path) as z:
+                keys = tuple(new_elite.keys())
+                if all(k in z.files for k in keys):
+                    exist_mask = ~np.isin(z["run_id"], np.unique(new_elite["run_id"]))
+                    merged = {
+                        k: np.concatenate([z[k][exist_mask], new_elite[k]], axis=0)
+                        for k in keys
+                    }
+                else:
+                    merged = new_elite
+        else:
+            merged = new_elite
+
+        # 上限超過時は「勝利 > 高到達フロア > 新しい世代」の優先順でラン単位に保持
+        n_cur = len(merged["target_win"])
+        if n_cur > self.max_elite_samples:
+            rids = merged["run_id"]
+            uniq_rids, first_idx = np.unique(rids, return_index=True)
+            # ランごとの優先度スコア: 勝利(+1000) + 到達フロア(0..56) + 世代新しさ微小項
+            priorities = (
+                merged["target_win"][first_idx] * 1000.0
+                + merged["target_floor"][first_idx] * 56.0
+                + (uniq_rids.astype(np.float64) / 1e9)
+            )
+            order = np.argsort(-priorities)
+            keep_rids: list[int] = []
+            acc_count = 0
+            _, counts = np.unique(rids, return_counts=True)
+            for idx_o in order:
+                c = int(counts[idx_o])
+                if acc_count + c > self.max_elite_samples and keep_rids:
+                    continue
+                keep_rids.append(int(uniq_rids[idx_o]))
+                acc_count += c
+                if acc_count >= self.max_elite_samples:
+                    break
+            keep_mask = np.isin(rids, np.asarray(keep_rids, dtype=np.int64))
+            merged = {k: v[keep_mask] for k, v in merged.items()}
+
+        np.savez_compressed(pool_path, **merged)
+
     def import_external_npz(self, npz_path: str | Path, iteration: int = 0) -> Path:
-        """Phase 2 等で収集済みの外部 .npz を指定世代シャードとして取り込む。"""
+        """外部 .npz を指定世代シャードとして取り込む。"""
         src = Path(npz_path)
         dst = self.shard_path(iteration)
-        data = np.load(src)
-        arrays = {k: data[k] for k in BUFFER_KEYS if k in data.files}
+        with np.load(src) as data:
+            avail_keys = [k for k in BASE_BUFFER_KEYS + V3_EXTRA_KEYS if k in data.files]
+            arrays = {k: data[k] for k in avail_keys}
         offset = iteration * 100_000
         arrays["run_id"] = arrays["run_id"].astype(np.int64) + offset
         np.savez_compressed(dst, **arrays)
+        self._update_elite_pool(arrays)
         return dst
 
     def load_merged(self) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-        """直近 max_generations 世代のシャードを結合し、最新 max_samples 件を返す。"""
+        """直近 max_generations 世代シャード＋過去世代の勝利/高到達エリートプールを結合して返す。"""
         shards = self.list_shards()
         if not shards:
             raise RuntimeError(f"リプレイバッファが空です: {self.buffer_dir}")
 
         selected = shards[-self.max_generations :]
-        chunks: dict[str, list[np.ndarray]] = {k: [] for k in BUFFER_KEYS}
-        total_loaded = 0
+        with np.load(selected[-1]) as latest_z:
+            has_v3 = all(k in latest_z.files for k in V3_EXTRA_KEYS)
+        active_keys = BASE_BUFFER_KEYS + V3_EXTRA_KEYS if has_v3 else BASE_BUFFER_KEYS
 
+        chunks: dict[str, list[np.ndarray]] = {k: [] for k in active_keys}
         for path in selected:
             with np.load(path) as z:
-                n = len(z["target_win"])
-                total_loaded += n
-                for k in BUFFER_KEYS:
+                if not all(k in z.files for k in active_keys):
+                    continue
+                for k in active_keys:
                     chunks[k].append(z[k])
 
-        merged = {k: np.concatenate(chunks[k], axis=0) for k in BUFFER_KEYS}
+        merged = {k: np.concatenate(chunks[k], axis=0) for k in active_keys}
 
-        # 上限超過時は新しいサンプル（末尾）を優先して切り出す
-        n_total = len(merged["target_win"])
-        if n_total > self.max_samples:
-            sl = slice(n_total - self.max_samples, n_total)
+        # 通常ウィンドウの上限切り詰め（新しいサンプル優先）
+        recent_cap = max(1, self.max_samples)
+        n_recent = len(merged["target_win"])
+        if n_recent > recent_cap:
+            sl = slice(n_recent - recent_cap, n_recent)
             merged = {k: v[sl] for k, v in merged.items()}
+
+        # 通常ウィンドウから押し出された過去世代のエリート（勝利・高到達）ランを補完結合
+        elite_added_samples = 0
+        elite_added_runs = 0
+        pool_path = self.elite_pool_path()
+        if pool_path.exists() and self.max_elite_samples > 0:
+            with np.load(pool_path) as ez:
+                if all(k in ez.files for k in active_keys):
+                    active_rids = np.unique(merged["run_id"])
+                    extra_mask = ~np.isin(ez["run_id"], active_rids)
+                    if np.any(extra_mask):
+                        extra = {k: ez[k][extra_mask] for k in active_keys}
+                        elite_added_samples = int(len(extra["target_win"]))
+                        elite_added_runs = int(len(np.unique(extra["run_id"])))
+                        merged = {
+                            k: np.concatenate([extra[k], merged[k]], axis=0)
+                            for k in active_keys
+                        }
 
         n_final = len(merged["target_win"])
         n_runs = int(len(np.unique(merged["run_id"])))
@@ -128,6 +224,8 @@ class ReplayBuffer:
             "shards_used": len(selected),
             "total_samples": n_final,
             "unique_runs": n_runs,
+            "elite_retained_runs": elite_added_runs,
+            "elite_retained_samples": elite_added_samples,
             "sample_win_rate": win_rate,
             "sample_avg_floor": avg_floor,
         }

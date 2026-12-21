@@ -176,6 +176,18 @@ UPGRADE_PRIORITY: dict[str, float] = {
 }
 
 # ボスレリックの基礎評価
+LOW_VALUE_CHEST_RELICS = {
+    "Tiny Chest",
+    "The Boot",
+    "Boot",
+    "Juzu Bracelet",
+    "Ceramic Fish",
+    "Darkstone Periapt",
+    "Dream Catcher",
+    "Blue Candle",
+    "Bottled Flame",
+    "Maw Bank",
+}
 BOSS_RELIC_SCORE: dict[str, float] = {
     "Runic Pyramid": 92.0,
     "Snecko Eye": 90.0,
@@ -343,10 +355,21 @@ class MacroStrategy:
             if lbl.startswith("Take Gold"):
                 scored.append(MacroCandidate(a.index, lbl, 300.0, "ゴールドは必ず回収"))
             elif lbl.startswith("Take Key"):
+                rewards = state.get("rewards", {})
+                is_sapphire = ("Sapphire" in lbl) or bool(rewards.get("sapphire_key"))
                 if self.target_heart:
-                    # Act 3 なら青鍵・緑鍵を確実に回収
-                    prio = 320.0 if act >= 3 else 240.0
-                    scored.append(MacroCandidate(a.index, lbl, prio, "心臓ルートのため鍵を確保"))
+                    if not is_sapphire:
+                        # 炎エリート撃破後の緑鍵は必ず回収（レリックと競合しない）
+                        scored.append(MacroCandidate(a.index, lbl, 330.0, "炎エリートの緑鍵を回収"))
+                    elif act >= 3:
+                        scored.append(MacroCandidate(a.index, lbl, 320.0, "Act3宝箱で青鍵を確実に回収"))
+                    else:
+                        # Act 1〜2 の宝箱青鍵はレリックと排他のため、低価値レリック時のみ優先
+                        relic_names = [str(r) for r in rewards.get("relics", [])]
+                        if relic_names and all(rn in LOW_VALUE_CHEST_RELICS for rn in relic_names):
+                            scored.append(MacroCandidate(a.index, lbl, 295.0, f"低価値レリック({relic_names[0]})を青鍵に変換"))
+                        else:
+                            scored.append(MacroCandidate(a.index, lbl, 120.0, "序盤は戦力レリック優先・青鍵はAct3へ温存"))
                 else:
                     scored.append(MacroCandidate(a.index, lbl, -10.0, "通常クリア目標のため鍵不要"))
             elif lbl.startswith("Take Relic:"):
@@ -355,7 +378,7 @@ class MacroStrategy:
                 if self.target_heart and rewards.get("sapphire_key") and not keys.get("blue") and act >= 3:
                     scored.append(MacroCandidate(a.index, lbl, 180.0, "Act3青鍵優先のためレリック評価を抑制"))
                 else:
-                    scored.append(MacroCandidate(a.index, lbl, 290.0, "レリックは必ず回収"))
+                    scored.append(MacroCandidate(a.index, lbl, 290.0, "レリックを回収"))
             elif lbl.startswith("Take Potion:"):
                 if not potions_full:
                     scored.append(MacroCandidate(a.index, lbl, 250.0, "ポーション枠に空きあり"))
@@ -391,18 +414,29 @@ class MacroStrategy:
         keys = state.get("keys", {})
         need_green_key = self.target_heart and (not keys.get("green", False))
 
-        # 部屋ごとの基礎価値（HP・所持金・Act に応じて動的調整）
+        # 初期補助輪: 序盤エリート前の最低限の戦力・ポーション有無（自滅突撃のみ防止）
+        deck = state.get("deck", [])
+        added_attacks = sum(1 for c in deck if _clean_card_name(c["name"]) in FRONTLOAD_ATTACKS)
+        potions_cnt = len(state.get("potions", []))
+
+        # 部屋ごとの基礎価値（HP・所持金・Act・最低戦力に応じて動的調整）
         def room_value(room: str, is_burning: bool, y: int) -> float:
             if room == "ELITE":
                 if is_burning and need_green_key:
-                    # Act 3 なら炎エリート必須、Act 1/2 は HP に余裕があれば狙う
+                    # Act 3 なら炎エリート必須。Act 1 での無条件特攻は自滅原因のため禁止し、Act 2 後半で余裕がある時のみ許可
                     if act == 3:
                         return 250.0
-                    return 50.0 if hp_ratio >= 0.72 else -40.0
-                if hp_ratio >= 0.68:
-                    return 28.0 if act == 1 else 22.0
-                if hp_ratio >= 0.50:
-                    return 8.0
+                    if act == 2 and y >= 7 and hp_ratio >= 0.75 and potions_cnt >= 1:
+                        return 36.0
+                    return -45.0
+                # エリート直前（あと1〜2マス）まで来た時点で攻撃未補強かつポーション無しなら緊急回避（Floor 0時点では将来の成長余地を残す）
+                steps_ahead = y - cur_y
+                if act == 1 and steps_ahead <= 2 and added_attacks < 2 and potions_cnt == 0:
+                    return -25.0
+                if hp_ratio >= 0.68 and (steps_ahead > 2 or added_attacks >= 2 or potions_cnt >= 1 or act >= 2):
+                    return 26.0 if act == 1 else 22.0
+                if hp_ratio >= 0.55 and potions_cnt >= 2:
+                    return 12.0
                 return -35.0
             if room == "REST":
                 return 34.0 if hp_ratio < 0.65 else 20.0

@@ -59,7 +59,7 @@ def evaluate_arena(
     det: int,
     lookahead: int,
     eval_device: str = "auto",
-    nn_battle_bonus: float = 25.0,
+    nn_battle_bonus: float = 0.0,
 ) -> dict[str, Any]:
     """固定検証シード群（A0 + A20H）で候補モデルの実力を計測する。"""
     evaluator = _open_evaluator(checkpoint_path, eval_device)
@@ -138,8 +138,11 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=12, help="自己対戦・評価の並列スレッド数")
     parser.add_argument("--arena-runs", type=int, default=8, help="アリーナ検証ラン数（A0/A20H 各 N ラン）")
     parser.add_argument("--curriculum", type=str, default="progressive", choices=["progressive", "mixed", "a20h"])
-    parser.add_argument("--nn-weight", type=float, default=0.65, help="NN マクロ重み")
-    parser.add_argument("--nn-battle-bonus", type=float, default=25.0, help="戦闘接戦時の NN 再ランキング係数")
+    parser.add_argument("--nn-weight", type=float, default=0.65, help="NN マクロ重み（アニーリング無効時の基準値）")
+    parser.add_argument("--anneal-nn-weight", action="store_true", help="世代進行に応じて補助輪を外しNN重みを段階的に引き上げる")
+    parser.add_argument("--min-nn-weight", type=float, default=0.55, help="アニーリング初期世代のNNマクロ重み")
+    parser.add_argument("--max-nn-weight", type=float, default=0.82, help="アニーリング最終世代のNNマクロ重み")
+    parser.add_argument("--nn-battle-bonus", type=float, default=0.0, help="戦闘接戦時の NN 再ランキング係数")
     parser.add_argument("--temperature", type=float, default=8.0, help="自己対戦の Top-K 探索温度")
     parser.add_argument("--det", type=int, default=3, help="自己対戦・評価の戦闘決定化ワールド数")
     parser.add_argument("--epochs", type=int, default=16, help="1 世代あたりの最大エポック数")
@@ -152,6 +155,7 @@ def main() -> None:
     parser.add_argument("--best-ckpt", type=str, default="checkpoints/oracle_best.pt", help="最良モデル保存先")
     parser.add_argument("--init-ckpt", type=str, default="checkpoints/oracle_v1.pt", help="初期モデルパス")
     parser.add_argument("--init-npz", type=str, default="runs/datasets/bootstrap_v1.npz", help="初期データ取り込みパス")
+    parser.add_argument("--no-warm-start", action="store_true", help="Primacy Bias防止のため毎世代クリーン初期化から学習する")
     parser.add_argument("--fresh", action="store_true", help="旧データ・旧モデルを引き継がず最新版探索でゼロから開始")
     parser.add_argument("--resume", action="store_true", help="既存 work-dir の履歴から途中再開")
     args = parser.parse_args()
@@ -227,7 +231,13 @@ def main() -> None:
     for it in range(start_iter, end_iter + 1):
         t_iter = time.perf_counter()
         schedule = curriculum_schedule(it, args.curriculum)
-        print(f"\n================ Expert Iteration Gen {it} (curriculum={schedule}) ================")
+        if args.anneal_nn_weight:
+            # Gen 1 (モデル未学習) は 0、Gen 2 から段階的に min_nn_weight -> max_nn_weight へ引き上げて補助輪を減らす
+            progress = min(1.0, max(0.0, (it - 2) / max(1, end_iter - 2)))
+            cur_nn_weight = round(args.min_nn_weight + (args.max_nn_weight - args.min_nn_weight) * progress, 3)
+        else:
+            cur_nn_weight = args.nn_weight
+        print(f"\n================ Expert Iteration Gen {it} (curriculum={schedule}, nn_weight={cur_nn_weight}) ================")
 
         # 1. 最新ベストモデルで自己対戦データ生成（--fresh の Gen 1 はモデル未作成なので最新版探索＋ヒューリスティックで収集）
         use_best_for_sp = best_ckpt.exists() and (not args.fresh or it > 1 or bool(history))
@@ -237,10 +247,11 @@ def main() -> None:
             start_seed=10_000 + it * 10_000,
             workers=args.workers,
             ascension_schedule=schedule,
-            nn_macro_weight=args.nn_weight if evaluator is not None else 0.0,
+            nn_macro_weight=cur_nn_weight if evaluator is not None else 0.0,
             nn_battle_bonus=args.nn_battle_bonus if evaluator is not None else 0.0,
             macro_temperature=args.temperature,
             det=args.det,
+            elite_det=max(args.det, 4),
             boss_det=max(args.det, 5),
         )
         try:
@@ -258,13 +269,17 @@ def main() -> None:
         merged_arrays, buf_info = buffer.load_merged()
         print(
             f"  [Buffer] 累計 {buf_info['total_samples']:,} サンプル ({buf_info['unique_runs']} runs, "
-            f"shards={buf_info['shards_used']}) | 今回自己対戦: {sp_stats['wins']}/{sp_stats['runs']} 勝, "
-            f"平均 F{sp_stats['avg_floor']:.1f}"
+            f"elite保持={buf_info.get('elite_retained_runs', 0)} runs, shards={buf_info['shards_used']}) | "
+            f"今回自己対戦: {sp_stats['wins']}/{sp_stats['runs']} 勝, 平均 F{sp_stats['avg_floor']:.1f}"
         )
 
-        # 2. 候補モデルの学習（Warm Start + VRAM常駐バッチ学習 + Early Stopping + GPU 安全制御）
+        # 2. 候補モデルの学習（Warm Start or Clean + VRAM常駐バッチ学習 + Early Stopping + GPU 安全制御）
         cand_ckpt = work_dir / "candidates" / f"oracle_gen_{it:04d}.pt"
-        warm_start = best_ckpt if (best_ckpt.exists() and (not args.fresh or it > 1 or bool(history))) else None
+        warm_start = (
+            None
+            if args.no_warm_start
+            else (best_ckpt if (best_ckpt.exists() and (not args.fresh or it > 1 or bool(history))) else None)
+        )
         effective_lr = args.lr * 0.4 if warm_start is not None else args.lr
         train_cfg = TrainConfig(
             epochs=args.epochs,
@@ -288,7 +303,7 @@ def main() -> None:
             a0_seeds=a0_val_seeds,
             a20_seeds=a20_val_seeds,
             workers=args.workers,
-            nn_weight=args.nn_weight,
+            nn_weight=cur_nn_weight,
             det=args.det,
             lookahead=1,
             eval_device=args.eval_device,

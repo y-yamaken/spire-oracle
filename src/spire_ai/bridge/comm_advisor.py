@@ -81,13 +81,16 @@ class CommAdvisor:
         use_cpp_search: bool = True,
         search_det: int = 8,
         search_lookahead: int = 1,
+        nn_battle_bonus: float = 0.0,
+        nn_map_scale: float = 0.0,
     ) -> None:
         self.evaluator = evaluator
         self.macro = MacroStrategy(target_heart=target_heart)
         self.use_cpp_search = use_cpp_search
         self.search_det = search_det
         self.search_lookahead = search_lookahead
-        self.nn_battle_bonus: float = 25.0
+        self.nn_battle_bonus: float = nn_battle_bonus
+        self.nn_map_scale: float = nn_map_scale
         self.nn_battle_top_k: int = 5
         self._skipped_card_reward_floor: int | None = None
         self._skipped_card_reward_ordinals: set[tuple[int, int]] = set()
@@ -293,6 +296,16 @@ class CommAdvisor:
                 sim_s["gold"] = max(0, int(sim_s.get("gold", 0)) - price)
                 sim_s["relics"].append(dict(meta["relic_obj"]))
                 return sim_s
+            if shop_kind == "potion" and isinstance(meta.get("potion_obj"), dict):
+                cap = int(state.get("potion_capacity", 3))
+                if len(state.get("potions", [])) >= cap:
+                    return None
+                sim_s = copy.deepcopy(state)
+                sim_s["gold"] = max(0, int(sim_s.get("gold", 0)) - price)
+                po = dict(meta["potion_obj"])
+                po["slot"] = len(sim_s["potions"])
+                sim_s["potions"].append(po)
+                return sim_s
             if shop_kind == "purge":
                 sim_s = copy.deepcopy(state)
                 sim_s["gold"] = max(0, int(sim_s.get("gold", 0)) - price)
@@ -315,6 +328,25 @@ class CommAdvisor:
                 return sim_s
             if lbl.startswith("Leave Shop") or lbl.startswith("Proceed"):
                 return state
+            return None
+
+        # 6. マップ画面（nn_map_scale > 0 かつ StateEncoder v3 が有効な場合のみ決定論的 Afterstate を生成）
+        if raw_screen == "MAP":
+            if self.nn_map_scale <= 0.0:
+                return None
+            supports_map = bool(getattr(getattr(self.evaluator, "encoder", None), "supports_map_features", False))
+            mp = state.get("map")
+            if supports_map and isinstance(mp, dict) and "next_x" in meta and "next_y" in meta:
+                nx = int(meta["next_x"])
+                ny = int(meta["next_y"])
+                rows = mp.get("rows", [])
+                if 0 <= ny < len(rows) and 0 <= nx < len(rows[ny]):
+                    sim_s = copy.deepcopy(state)
+                    sim_s["map"]["cur_x"] = nx
+                    sim_s["map"]["cur_y"] = ny
+                    sim_s["floor_num"] = int(sim_s.get("floor_num", 0)) + 1
+                    sim_s["cur_room"] = str(rows[ny][nx].get("room", meta.get("room", "MONSTER")))
+                    return sim_s
             return None
 
         return None
@@ -550,7 +582,8 @@ class CommAdvisor:
             if a.index in nn_deltas:
                 dw, df = nn_deltas[a.index]
                 delta_w = round(dw, 2)
-                score += dw * 4.0 + df * 3.0
+                scale = self.nn_map_scale if raw_screen == "MAP" else 1.0
+                score += (dw * 4.0 + df * 3.0) * scale
                 reason = f"NN勝率 {dw:+.2f}% / 到達 {df:+.2f}F | {reason}"
 
             # 戦闘中 GRID (Headbutt / Exhume / Liquid Memories 等) で直前 C++ 先読みの計画カードを最優先反映
@@ -643,8 +676,9 @@ class CommAdvisor:
         # CommunicationMod が現在許可しているコマンドへの逆引きマップ
         cmd_to_action = {a.command: a for a in comm_actions}
         is_boss = bool(snapshot.get("is_boss") or snapshot.get("is_heart"))
-        det = max(self.search_det, 12) if is_boss else self.search_det
-        lookahead = max(self.search_lookahead, 2) if is_boss else self.search_lookahead
+        is_elite = bool(snapshot.get("is_elite"))
+        det = max(self.search_det, 12) if is_boss else (max(self.search_det, 8) if is_elite else self.search_det)
+        lookahead = max(self.search_lookahead, 2) if (is_boss or is_elite) else self.search_lookahead
         self._search_step_counter += 1
 
         try:

@@ -68,3 +68,41 @@ def test_replay_buffer_self_play_and_trainer_e2e(tmp_path: Path) -> None:
     )
     assert dash.exists()
     assert "Spire Oracle Expert Iteration" in dash.read_text(encoding="utf-8")
+
+
+def test_replay_buffer_retains_elite_victory_runs_across_generations(tmp_path: Path) -> None:
+    """古い通常シャードが世代上限で押し出されても、過去の勝利・高到達ランがエリートプールから保持されること。"""
+    from spire_ai.env import SpireEnvironment
+    from spire_ai.nn.encoder import StateEncoder
+
+    buf = ReplayBuffer(tmp_path / "elite_buf", max_generations=1, max_samples=5000, max_elite_samples=2000)
+    enc = StateEncoder(version=3)
+    s = enc.encode(SpireEnvironment("IRONCLAD", seed=1, ascension=20).get_state())
+
+    # Gen 1: ラン0（勝利）+ ラン1（低フロア敗北）
+    buf.add_generation(
+        iteration=1,
+        samples=[s, s, s, s],
+        target_win=[1.0, 1.0, 0.0, 0.0],
+        target_floor=[1.0, 1.0, 0.15, 0.15],
+        target_battle_hp=[0.8, 0.8, 0.0, 0.0],
+        battle_mask=[1.0, 0.0, 1.0, 0.0],
+        run_ids=[0, 0, 1, 1],
+    )
+    # Gen 2: ラン0（低フロア敗北のみ）。max_generations=1 なので通常シャードは Gen 2 のみになる
+    buf.add_generation(
+        iteration=2,
+        samples=[s, s],
+        target_win=[0.0, 0.0],
+        target_floor=[0.20, 0.20],
+        target_battle_hp=[0.0, 0.0],
+        battle_mask=[1.0, 0.0],
+        run_ids=[0, 0],
+    )
+
+    merged, info = buf.load_merged()
+    # Gen 2 の 2 サンプル + Gen 1 の勝利ラン 2 サンプル = 計 4 サンプルが結合されること
+    assert info["total_samples"] == 4
+    assert info["elite_retained_runs"] == 1
+    assert info["elite_retained_samples"] == 2
+    assert int((merged["target_win"] >= 0.5).sum()) == 2

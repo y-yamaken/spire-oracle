@@ -75,6 +75,30 @@ def resolve_monster_vocab_id(raw_id: str, fallback_name: str = "") -> int:
     return _stable_id(raw_id or fallback_name, MONSTER_VOCAB_SIZE)
 
 
+def resolve_potion_vocab_id(raw_id: str, fallback_name: str = "") -> int:
+    """CommunicationMod ポーション ID を学習時と同一の sts::Potion 整数値へ解決する。"""
+    if hasattr(spire_core, "resolve_potion_id"):
+        for raw in (raw_id.strip(), fallback_name.strip()):
+            if not raw:
+                continue
+            pid = int(spire_core.resolve_potion_id(raw))
+            if 0 < pid < 64:
+                return pid
+    return _stable_id(raw_id or fallback_name, 64)
+
+
+def resolve_boss_vocab_id(act_boss: str) -> int:
+    """CommunicationMod の act_boss 名を学習時と同一の sts::MonsterEncounter 整数値へ解決する。"""
+    clean = act_boss.strip()
+    if not clean:
+        return 0
+    if hasattr(spire_core, "resolve_boss_id"):
+        bid = int(spire_core.resolve_boss_id(clean))
+        if bid > 0:
+            return bid
+    return resolve_monster_vocab_id(clean)
+
+
 def _build_encoded_card_dict(card_obj: dict[str, Any]) -> dict[str, Any]:
     """CommunicationMod カード辞書を encoder.py / macro.py 共通の公式 ID 付き辞書へ変換する。"""
     disp_name = str(card_obj.get("name", "Unknown"))
@@ -347,7 +371,8 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         potion_list.append(
             {
                 "slot": idx,
-                "id": _stable_id(pname, 64),
+                "id": resolve_potion_vocab_id(pid, pname),
+                "raw_id": pid,
                 "name": pname,
                 "can_use": bool(p.get("can_use", False)),
                 "requires_target": bool(p.get("requires_target", False)),
@@ -379,7 +404,7 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
         "cur_hp": int(gs.get("current_hp", 0)),
         "max_hp": max(1, int(gs.get("max_hp", 80))),
         "gold": int(gs.get("gold", 0)),
-        "boss_id": resolve_monster_vocab_id(str(gs.get("act_boss", ""))),
+        "boss_id": resolve_boss_vocab_id(str(gs.get("act_boss", ""))),
         "cur_room": str(gs.get("room_type", "")),
         "keys": {
             "red": bool(keys_raw.get("ruby", False)),
@@ -485,6 +510,9 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
             "frail": _power_amount(p_powers, "Frail"),
             "cards_played_this_turn": int(combat.get("cards_discarded_this_turn", 0)),
             "hand": hand_list,
+            "draw_pile": [_build_encoded_card_dict(c) for c in (combat.get("draw_pile") or []) if isinstance(c, dict)],
+            "discard_pile": [_build_encoded_card_dict(c) for c in (combat.get("discard_pile") or []) if isinstance(c, dict)],
+            "exhaust_pile": [_build_encoded_card_dict(c) for c in (combat.get("exhaust_pile") or []) if isinstance(c, dict)],
             "draw_pile_size": len(combat.get("draw_pile") or []),
             "discard_pile_size": len(combat.get("discard_pile") or []),
             "exhaust_pile_size": len(combat.get("exhaust_pile") or []),
@@ -705,6 +733,13 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
                                 if str(sp.get("name", "")).lower() == low or str(sp.get("id", "")).lower() == low:
                                     meta["shop_kind"] = "potion"
                                     meta["price"] = int(sp.get("price", 0))
+                                    sp_id = str(sp.get("id", ""))
+                                    sp_name = str(sp.get("name", sp_id or ch_str))
+                                    meta["potion_obj"] = {
+                                        "id": resolve_potion_vocab_id(sp_id, sp_name),
+                                        "raw_id": sp_id,
+                                        "name": sp_name,
+                                    }
                                     shop_slots[f"CHOOSE {idx}"] = {"kind": "potion", "slot": p_i}
                                     break
                 actions.append(

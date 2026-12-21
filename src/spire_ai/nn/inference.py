@@ -41,7 +41,7 @@ class OracleEvaluator:
         self.device = torch.device(device)
         self.model = model.to(self.device)
         self.model.eval()
-        self.encoder = StateEncoder()
+        self.encoder = StateEncoder(version=self.model.config.arch_version)
 
     @classmethod
     def from_checkpoint(
@@ -49,10 +49,10 @@ class OracleEvaluator:
         checkpoint_path: str | Path,
         device: str = "cpu",
     ) -> OracleEvaluator:
-        """保存済みチェックポイントから評価器を復元する。"""
+        """保存済みチェックポイントから評価器を復元する（v2 / v3 自動判別）。"""
         ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
         cfg_dict = ckpt.get("model_config", {})
-        cfg = OracleModelConfig(**cfg_dict)
+        cfg = OracleModelConfig.from_dict(cfg_dict)
         model = SpireOracleNet(cfg)
         model.load_state_dict(ckpt["model_state_dict"])
         return cls(model=model, device=device)
@@ -105,6 +105,7 @@ class BatchedOracleEvaluator:
         self.device = torch.device(device)
         self.model = model.to(self.device)
         self.model.eval()
+        self.encoder = StateEncoder(version=self.model.config.arch_version)
         self.max_batch_size = max(1, int(max_batch_size))
         self.max_wait_sec = max(0.0002, float(max_wait_ms) / 1000.0)
         self.use_amp = self.device.type == "cuda"
@@ -132,7 +133,7 @@ class BatchedOracleEvaluator:
     ) -> BatchedOracleEvaluator:
         ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
         cfg_dict = ckpt.get("model_config", {})
-        cfg = OracleModelConfig(**cfg_dict)
+        cfg = OracleModelConfig.from_dict(cfg_dict)
         model = SpireOracleNet(cfg)
         model.load_state_dict(ckpt["model_state_dict"])
         return cls(
@@ -148,8 +149,7 @@ class BatchedOracleEvaluator:
         if self._closed:
             raise RuntimeError("BatchedOracleEvaluator はすでにクローズされています。")
         # エンコード自体は各ワーカースレッド上で並列実行（NumPy 軽量処理）
-        encoder = StateEncoder()
-        encoded = [encoder.encode(s) for s in states]
+        encoded = [self.encoder.encode(s) for s in states]
         done = threading.Event()
         result_box: list[list[OraclePrediction]] = []
         self._queue.put((encoded, done, result_box))

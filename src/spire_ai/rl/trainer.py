@@ -25,7 +25,7 @@ from spire_ai.nn.inference import save_checkpoint
 from spire_ai.nn.model import OracleModelConfig, SpireOracleNet
 
 
-INPUT_KEYS = (
+BASE_INPUT_KEYS = (
     "global_feats",
     "card_ids",
     "card_zones",
@@ -38,7 +38,20 @@ INPUT_KEYS = (
     "monster_feats",
     "monster_mask",
 )
+V3_INPUT_KEYS = (
+    "boss_id",
+    "potion_ids",
+    "potion_feats",
+    "potion_mask",
+)
+INPUT_KEYS = BASE_INPUT_KEYS
 TARGET_KEYS = ("target_win", "target_floor", "target_battle_hp", "battle_mask")
+
+
+def _active_input_keys(arrays_or_tensors: dict[str, Any]) -> tuple[str, ...]:
+    if all(k in arrays_or_tensors for k in V3_INPUT_KEYS):
+        return BASE_INPUT_KEYS + V3_INPUT_KEYS
+    return BASE_INPUT_KEYS
 
 
 @dataclass(frozen=True)
@@ -61,9 +74,10 @@ class TrainConfig:
 
 class _TensorDictDataset(Dataset):
     def __init__(self, arrays: dict[str, np.ndarray], indices: np.ndarray) -> None:
+        in_keys = _active_input_keys(arrays)
         self.data = {
             k: torch.from_numpy(np.ascontiguousarray(arrays[k][indices]))
-            for k in INPUT_KEYS + TARGET_KEYS
+            for k in in_keys + TARGET_KEYS
         }
         self.length = len(indices)
 
@@ -111,7 +125,8 @@ def _eval_loader(
 
     for batch in loader:
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        inputs = {k: batch[k] for k in INPUT_KEYS}
+        in_keys = _active_input_keys(batch)
+        inputs = {k: batch[k] for k in in_keys}
         out = model(**inputs)
         loss = _compute_losses(out, batch, label_smoothing=0.0)
 
@@ -147,10 +162,11 @@ def _eval_gpu_tensors(
     battle_err = 0.0
     battle_n = 0.0
 
+    in_keys = _active_input_keys(tensors)
     for start in range(0, n_total, batch_size):
         end = min(n_total, start + batch_size)
         batch = {k: v[start:end] for k, v in tensors.items()}
-        inputs = {k: batch[k] for k in INPUT_KEYS}
+        inputs = {k: batch[k] for k in in_keys}
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
             out = model(**inputs)
             loss = _compute_losses(out, batch, label_smoothing=0.0)
@@ -199,23 +215,28 @@ def train_from_buffer(
     train_idx = np.nonzero(~val_mask)[0]
     val_idx = np.nonzero(val_mask)[0]
 
+    in_keys = _active_input_keys(arrays)
+    arch_version = 3 if len(in_keys) > len(BASE_INPUT_KEYS) else 2
+
     # 学習・検証テンソルを丸ごとデバイス（VRAM）に常駐させ、毎ステップの CPU->GPU 転送オーバーヘッドを排除
     train_tensors = {
         k: torch.from_numpy(np.ascontiguousarray(arrays[k][train_idx])).to(device, non_blocking=True)
-        for k in INPUT_KEYS + TARGET_KEYS
+        for k in in_keys + TARGET_KEYS
     }
     val_tensors = {
         k: torch.from_numpy(np.ascontiguousarray(arrays[k][val_idx])).to(device, non_blocking=True)
-        for k in INPUT_KEYS + TARGET_KEYS
+        for k in in_keys + TARGET_KEYS
     }
     n_train = len(train_idx)
     n_val = len(val_idx)
 
-    model_cfg = OracleModelConfig(dropout=cfg.dropout)
+    model_cfg = OracleModelConfig(dropout=cfg.dropout, arch_version=arch_version)
     model = SpireOracleNet(model_cfg).to(device)
     if warm_start_path is not None and Path(warm_start_path).exists():
         ckpt = torch.load(Path(warm_start_path), map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
+        ckpt_cfg = OracleModelConfig.from_dict(ckpt.get("model_config", {}))
+        if ckpt_cfg.arch_version == arch_version:
+            model.load_state_dict(ckpt["model_state_dict"])
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
@@ -240,7 +261,7 @@ def train_from_buffer(
             guard.begin_step()
             idx_slice = perm[start : start + cfg.batch_size]
             batch = {k: v.index_select(0, idx_slice) for k, v in train_tensors.items()}
-            inputs = {k: batch[k] for k in INPUT_KEYS}
+            inputs = {k: batch[k] for k in in_keys}
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):

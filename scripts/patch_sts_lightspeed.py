@@ -84,15 +84,47 @@ def patch_simple_agent_cpp() -> bool:
     return False
 
 
+def patch_game_action_sapphire_key() -> bool:
+    """宝箱でレリック取得後に青鍵が消えず二重取りできてしまう off-by-one バグを修正する。"""
+    path = STS_ROOT / "src" / "sim" / "search" / "GameAction.cpp"
+    text = path.read_text(encoding="utf-8")
+    old_block = (
+        "        case search::GameAction::RewardsActionType::RELIC:\n"
+        "            gc.obtainRelic(r.relics[a.getIdx1()]);\n"
+        "            r.removeRelicReward(a.getIdx1());\n"
+        "            if (a.getIdx1() == r.relicCount-1) {\n"
+        "                r.sapphireKey = false;\n"
+        "            }\n"
+        "            break;"
+    )
+    new_block = (
+        "        case search::GameAction::RewardsActionType::RELIC: {\n"
+        "            const int prevRelicCount = r.relicCount;\n"
+        "            gc.obtainRelic(r.relics[a.getIdx1()]);\n"
+        "            r.removeRelicReward(a.getIdx1());\n"
+        "            if (a.getIdx1() == prevRelicCount - 1) {\n"
+        "                r.sapphireKey = false;\n"
+        "            }\n"
+        "            break;\n"
+        "        }"
+    )
+    if old_block in text:
+        path.write_text(text.replace(old_block, new_block, 1), encoding="utf-8")
+        return True
+    return False
+
+
 def main() -> None:
     if not STS_ROOT.exists():
         raise FileNotFoundError(f"sts_lightspeed が見つかりません: {STS_ROOT}")
     hdr_count = patch_headers()
     map_changed = patch_map_cpp()
     agent_changed = patch_simple_agent_cpp()
+    key_changed = patch_game_action_sapphire_key()
     print(
         f"[patch_sts_lightspeed] headers={hdr_count}, "
-        f"Map.cpp={map_changed}, SimpleAgent.cpp={agent_changed}"
+        f"Map.cpp={map_changed}, SimpleAgent.cpp={agent_changed}, "
+        f"GameAction.cpp={key_changed}"
     )
 
 

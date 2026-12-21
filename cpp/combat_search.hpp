@@ -422,13 +422,18 @@ inline double evaluateBattleState(
     const CombatSearchConfig &cfg,
     bool midTurn
 ) {
-    // ポーション 1 個あたりの温存価値（雑魚戦ほど温存、ピンチ時やボス・心臓ほど惜しまず使用）
+    // ポーション 1 個あたりの温存価値（HP 1 点 ≒ 14〜15 点のスケールに整合させる初期補助輪）
+    // 雑魚戦で 2〜3 ダメージ防ぐためだけに切り札ポーションを即消費するのを防ぎ、エリート・ボスへ温存する
     double potionValue =
-        cfg.is_heart ? 1.0 :
-        cfg.is_boss  ? 5.0 :
-        cfg.is_elite ? 12.0 : 26.0;
-    if (root.hp * 100 <= std::max(1, bc.player.maxHp) * 40) {
-        potionValue *= 0.45; // HP 40% 以下のピンチ時は雑魚戦でも生存優先でポーション使用を許容
+        cfg.is_heart ? 8.0 :
+        cfg.is_boss  ? 35.0 :
+        cfg.is_elite ? 75.0 : 185.0;
+    const int rootNonFairyCount = root.potions - root.fairies;
+    if (rootNonFairyCount >= bc.potionCapacity && !cfg.is_boss && !cfg.is_heart) {
+        potionValue *= 0.60; // ポーション枠満杯時は次報酬の溢れを防ぐため使用基準を緩和
+    }
+    if (root.hp * 100 <= std::max(1, bc.player.maxHp) * 40 || root.hp <= 22) {
+        potionValue *= 0.40; // HP 40% 以下または残 HP 22 以下の危機時は生存最優先で使用を許容
     }
 
     const int curPotions = countPotions(bc);
