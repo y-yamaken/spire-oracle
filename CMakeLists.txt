@@ -9,6 +9,7 @@ project(
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Python と pybind11 の検出（.venv の pybind11 を優先）
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)

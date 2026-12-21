@@ -109,6 +109,11 @@ class BatchedOracleEvaluator:
         self.max_batch_size = max(1, int(max_batch_size))
         self.max_wait_sec = max(0.0002, float(max_wait_ms) / 1000.0)
         self.use_amp = self.device.type == "cuda"
+        self.amp_dtype = (
+            torch.bfloat16
+            if (self.use_amp and torch.cuda.is_bf16_supported())
+            else torch.float16
+        )
 
         self._queue: queue.Queue[
             tuple[list[EncodedState], threading.Event, list[list[OraclePrediction]]] | None
@@ -214,7 +219,7 @@ class BatchedOracleEvaluator:
                 k: torch.from_numpy(v).to(self.device, non_blocking=True)
                 for k, v in batch_np.items()
             }
-            with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=self.amp_dtype):
                 out = self.model(**batch_t)
 
             win_probs = out["win_prob"].float().detach().cpu().numpy()

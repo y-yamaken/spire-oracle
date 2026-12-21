@@ -240,7 +240,7 @@ def train_from_buffer(
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
-    use_amp = device.type == "cuda"
+    use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
     guard = GpuLoadGuard(
         duty_cycle=cfg.duty_cycle,
         check_interval_steps=80,

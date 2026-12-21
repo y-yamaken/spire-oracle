@@ -872,7 +872,23 @@ inline SubtreeOutcome evaluateSubtreeMultiTurn(
     }
 
     // 追加の先読みターンを展開（スケーリング・次ターン防御・連続ターン決着を評価）
-    for (int t = 0; t < cfg.lookahead_turns; ++t) {
+    // 単体のエリート・ボス戦（Lagavulin睡眠->起床->Siphon Soul、Champ 50%激怒->処刑、Hexaghost、Heart 3T周期など）は
+    // ターゲット分岐が1体のみで軽量なため、lookahead>=2 指定時は自動的に 3 ターン先読みへ深掘りしてホライゾン効果を防ぐ
+    int effectiveLookahead = cfg.lookahead_turns;
+    if (cfg.lookahead_turns >= 2 && (cfg.is_elite || cfg.is_boss || cfg.is_heart)) {
+        int aliveNow = 0;
+        for (int mIdx = 0; mIdx < afterFirstAction.monsters.monsterCount; ++mIdx) {
+            const auto &mon = afterFirstAction.monsters.arr[mIdx];
+            if (!mon.isDeadOrEscaped() && !mon.isHalfDead()) {
+                ++aliveNow;
+            }
+        }
+        if (aliveNow <= 1) {
+            effectiveLookahead = std::max(effectiveLookahead, 3);
+        }
+    }
+
+    for (int t = 0; t < effectiveLookahead; ++t) {
         std::vector<BeamNode> nextBeam;
         for (const auto &n : currentBeam) {
             if (n.bc.outcome != Outcome::UNDECIDED) {
