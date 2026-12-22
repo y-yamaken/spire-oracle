@@ -2100,6 +2100,26 @@ def test_act4_shop_ascenders_bane_and_heart_demon_form_preservation() -> None:
     adv_disarm = advisor.advise(disarm_heart)
     assert adv_disarm.best_command == "PLAY 1 0"  # ENDでパスせずDisarmで心臓の正の筋力を削る
 
+    # 7. Slime Boss 分裂閾値直前(HP 79/150, In=0)で分裂後のHP倍増錯覚に怯えてENDパスせず、しっかり深く削って分裂させること
+    slime_msg = json.loads(json.dumps(awk_msg))
+    slime_msg["game_state"]["act"] = 1
+    slime_msg["game_state"]["floor"] = 16
+    slime_msg["game_state"]["combat_state"]["player"] = {
+        "current_hp": 40, "max_hp": 80, "energy": 2, "block": 0, "powers": [{"id": "Strength", "amount": 2}],
+    }
+    slime_msg["game_state"]["combat_state"]["hand"] = [
+        {"id": "Carnage", "name": "大虐殺+", "upgrades": 1, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+    ]
+    slime_msg["game_state"]["combat_state"]["monsters"] = [
+        {
+            "id": "SlimeBoss", "name": "スライムボス", "current_hp": 79, "max_hp": 150, "block": 0,
+            "is_gone": False, "half_dead": False, "intent": "UNKNOWN", "move_base_damage": -1, "move_hits": 0,
+            "powers": [],
+        }
+    ]
+    adv_slime = advisor.advise(slime_msg)
+    assert adv_slime.best_command == "PLAY 1 0"  # 分裂を怖がってENDせずCarnage+(30ダメージ->HP49分裂)を叩き込む
+
 
 
 

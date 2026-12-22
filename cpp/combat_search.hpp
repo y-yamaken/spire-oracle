@@ -679,6 +679,13 @@ inline double evaluateBattleState(
             }
             if (!m.isDeadOrEscaped() && !m.isHalfDead()) {
                 remEnemyHp += m.curHp;
+                if (cfg.is_boss) {
+                    if (m.id == MonsterId::SLIME_BOSS) {
+                        remEnemyHp += m.curHp * 3.0;
+                    } else if (m.id == MonsterId::ACID_SLIME_L || m.id == MonsterId::SPIKE_SLIME_L) {
+                        remEnemyHp += m.curHp;
+                    }
+                }
             }
         }
         double lossBurnPen = 0.0;
@@ -719,6 +726,7 @@ inline double evaluateBattleState(
     int aliveMonsters = 0;
     int totalEnemyHp = 0;
     double enemyThreat = 0.0;
+    double splitPotential = 0.0;
     for (int i = 0; i < bc.monsters.monsterCount; ++i) {
         const auto &m = bc.monsters.arr[i];
         if (m.isDeadOrEscaped()) {
@@ -743,6 +751,17 @@ inline double evaluateBattleState(
         const double mMax = std::max(1, m.maxHp);
         const double mRatio = static_cast<double>(m.curHp) / mMax;
         enemyThreat += m.curHp * enemyHpUnitWeight + m.block * 0.35 + mRatio * 25.0;
+
+        // Slime Boss 戦（cfg.is_boss）では HP 50% 以下で大型 2 体->中型 4 体へ 2 段階分裂するため、
+        // 潜在分裂 HP と個体数増分を splitPotential として計上し「分裂させると総 HP・個体数が急増して大損に見えるホライゾン崖（寸止め自滅）」を防ぐ。
+        // 注意: enemyThreat に加算すると maxBuffCredit（Demon Form 等のバフ上限）が膨張してファーミングハックを誘発するため必ず別変数で減点する
+        if (cfg.is_boss) {
+            if (m.id == MonsterId::SLIME_BOSS) {
+                splitPotential += m.curHp * 3.0 * enemyHpUnitWeight + 180.0;
+            } else if (m.id == MonsterId::ACID_SLIME_L || m.id == MonsterId::SPIKE_SLIME_L) {
+                splitPotential += m.curHp * enemyHpUnitWeight + 60.0;
+            }
+        }
 
         // 敵に付いているデバフの恩恵
         if (m.vulnerable > 0) {
@@ -778,6 +797,7 @@ inline double evaluateBattleState(
         }
     }
     score -= enemyThreat;
+    score -= splitPotential;
     score -= aliveMonsters * 24.0;
 
     // 2b. 状態異常・呪いによる手札詰まり（特に Runic Pyramid 所持時）および将来ドロー汚染ペナルティ
@@ -922,9 +942,12 @@ inline double evaluateBattleState(
                         score -= 50.0 * remScale;
                     }
                 } else if (!hasCorruption) {
+                    const bool isPyramidCleaner =
+                        hasPyramid && !hasMedKit &&
+                        (c.id == CardId::TRUE_GRIT || c.id == CardId::BURNING_PACT);
                     if (c.id == CardId::SPOT_WEAKNESS || c.id == CardId::ENTRENCH ||
-                        c.id == CardId::SECOND_WIND ||
-                        (cfg.is_heart && (c.id == CardId::SHOCKWAVE || c.id == CardId::FLAME_BARRIER)) ||
+                        c.id == CardId::SECOND_WIND || isPyramidCleaner ||
+                        (cfg.is_heart && c.id == CardId::FLAME_BARRIER) ||
                         (c.id == CardId::LIMIT_BREAK && c.isUpgraded())) {
                         score -= 24.0 * remScale;
                     }
