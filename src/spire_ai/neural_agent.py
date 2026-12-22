@@ -18,12 +18,12 @@ from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
 
 @dataclass(frozen=True)
 class OracleHybridConfig(AgentConfig):
-    """NN ハイブリッドエージェントの追加設定。"""
+    """NN ハイブリッドエージェントの追加設定（マクロ・マップ NN Afterstate 統合）。"""
 
-    nn_macro_weight: float = 0.65   # マクロ判断（カード・ショップ・焚き火等）における NN Afterstate 価値の重み (0.0..1.0)
-    nn_map_weight: float = 0.0      # マップルート選択における NN 価値の補助重み（基本は DP 先読み主導）
-    nn_battle_bonus: float = 0.0    # 戦闘 Top-K 候補の NN 盤面評価ブレンド係数（既定0.0=分布ズレ防止）
-    nn_battle_top_k: int = 3        # 戦闘で NN 再評価を行う上位候補数
+    nn_macro_weight: float = 0.80   # マクロ判断（カード・ショップ・焚き火・イベント等）における NN Afterstate 価値の重み (0.0..1.0)
+    nn_map_weight: float = 0.25     # マップルート選択における NN Afterstate 価値の重み (0.0..1.0)
+    nn_battle_bonus: float = 0.0    # 戦闘接戦 Top-K 候補の NN Afterstate 盤面評価ブレンド係数
+    nn_battle_top_k: int = 4        # 戦闘で NN 再評価を行う上位候補数
 
 
 class OracleHybridAgent(HybridSpireAgent):
@@ -80,26 +80,35 @@ class OracleHybridAgent(HybridSpireAgent):
             rng_seed=step_seed,
         )
 
-        # 上位 K 候補の 1 手後盤面を NN で一括評価（Neural Reranking）
-        top_k = min(self.oracle_config.nn_battle_top_k, len(search_out.candidates))
-        nn_preds: dict[int, OraclePrediction] = {}
-        if top_k > 1 and self.oracle_config.nn_battle_bonus > 0.0:
-            after_states: list[dict[str, Any]] = []
-            cand_slice = search_out.candidates[:top_k]
-            for c in cand_slice:
-                sim = env.clone()
-                sim.step(c.action_index)
-                after_states.append(sim.get_state())
-            preds = self.evaluator.evaluate_states(after_states)
-            for c, p in zip(cand_slice, preds):
-                nn_preds[c.action_index] = p
+        # 接戦の上位 K 候補の 1 手後盤面（Afterstate）を NN で一括評価（Neural Reranking）
+        nn_preds: dict[int, tuple[OraclePrediction, dict[str, Any]]] = {}
+        if len(search_out.candidates) >= 2 and self.oracle_config.nn_battle_bonus > 0.0:
+            top_sc = search_out.candidates[0].mean_score
+            margin = max(80.0, self.oracle_config.nn_battle_bonus * 1.5)
+            cand_slice = [
+                c for c in search_out.candidates[: self.oracle_config.nn_battle_top_k]
+                if (top_sc - c.mean_score) <= margin
+            ]
+            if len(cand_slice) >= 2:
+                after_states: list[dict[str, Any]] = []
+                for c in cand_slice:
+                    sim = env.clone()
+                    sim.step(c.action_index)
+                    aft_s = sim.get_state()
+                    aft_s["outcome"] = sim.outcome
+                    after_states.append(aft_s)
+                preds = self.evaluator.evaluate_states(after_states)
+                for c, p, aft_s in zip(cand_slice, preds, after_states):
+                    nn_preds[c.action_index] = (p, aft_s)
 
         ranked = []
         for c in search_out.candidates:
-            p = nn_preds.get(c.action_index)
+            item = nn_preds.get(c.action_index)
+            p: OraclePrediction | None = None
             nn_val = 0.0
-            if p is not None:
-                nn_val = (p.battle_hp_ratio * 0.6 + p.win_prob * 0.4) * self.oracle_config.nn_battle_bonus
+            if item is not None:
+                p, aft_s = item
+                nn_val = p.battle_value_for_afterstate(aft_s) * self.oracle_config.nn_battle_bonus
             ranked.append((c.mean_score + nn_val, c, p))
 
         ranked.sort(key=lambda item: item[0], reverse=True)

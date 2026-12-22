@@ -100,11 +100,31 @@ def test_v3_features_map_afterstate_and_v2_backward_compat(tmp_path: Path) -> No
     p2 = ev_v2.evaluate_state(st_map)
     assert 0.0 <= p2.win_prob <= 1.0
 
-    # v3 モデルでは nn_map_weight > 0 指定時に MAP_SCREEN でも乱数リークなしの決定論的マップ Afterstate 評価が効くこと
+    # v3 モデルでは nn_map_weight > 0 / nn_battle_bonus > 0 指定時に MAP_SCREEN でも戦闘でも NN 評価が効くこと
     net_v3 = SpireOracleNet(OracleModelConfig(d_model=32, nhead=4, num_layers=1, dim_feedforward=64, arch_version=3))
     ev_v3 = OracleEvaluator(net_v3, device="cpu")
-    agent_v3 = OracleHybridAgent(evaluator=ev_v3, config=OracleHybridConfig(nn_map_weight=0.2, record_trace=True))
+    agent_v3 = OracleHybridAgent(
+        evaluator=ev_v3,
+        config=OracleHybridConfig(nn_map_weight=0.35, nn_battle_bonus=35.0, record_trace=True),
+    )
     _, rec_map = agent_v3.choose_action(env, step_seed=1)
     assert rec_map is not None
     if len(env.get_legal_actions()) > 1:
         assert "NN勝率" in rec_map.reason
+
+    # 戦闘 Afterstate 価値（継続中・勝利確定・敗北確定）と自己対戦でのターン途中 Afterstate 収集が一貫動作すること
+    pred = ev_v3.evaluate_state(st_map)
+    v_win = pred.battle_value_for_afterstate({"in_battle": False, "outcome": "VICTORY", "cur_hp": 60, "max_hp": 80})
+    v_loss = pred.battle_value_for_afterstate({"in_battle": False, "outcome": "LOSS", "cur_hp": 0, "max_hp": 80})
+    assert v_win > v_loss
+
+    from spire_ai.rl.self_play import SelfPlayConfig, run_self_play_batch
+
+    sp_samples, _, _, sp_bhp, sp_bmask, _, sp_stats = run_self_play_batch(
+        SelfPlayConfig(num_runs=2, workers=2, ascension_schedule=(0, 20), det=2, elite_det=2, boss_det=2),
+        evaluator=ev_v3,
+        verbose=False,
+    )
+    assert sp_stats["runs"] == 2
+    assert len(sp_samples) == len(sp_bhp) == len(sp_bmask)
+    assert sum(sp_bmask) > 0

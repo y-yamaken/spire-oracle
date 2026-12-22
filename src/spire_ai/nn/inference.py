@@ -29,6 +29,21 @@ class OraclePrediction:
         """勝率と到達進捗を統合した総合スコア（0..100 スケール）。"""
         return (self.win_prob * 65.0) + ((self.expected_floor / 56.0) * 35.0)
 
+    def battle_value_for_afterstate(self, after_state: dict[str, Any]) -> float:
+        """戦闘 1 手後状態（継続中・勝利確定・敗北確定のいずれにも対応）の統合 NN 価値 (0..1) を返す。"""
+        if bool(after_state.get("in_battle", True)):
+            hp_term = max(0.0, min(1.0, self.battle_hp_ratio))
+        else:
+            outcome = str(after_state.get("outcome", "")).upper()
+            cur_hp = float(after_state.get("cur_hp", 0))
+            max_hp = max(1.0, float(after_state.get("max_hp", 80)))
+            if "LOSS" in outcome or cur_hp <= 0.0:
+                hp_term = 0.0
+            else:
+                hp_term = max(0.0, min(1.0, cur_hp / max_hp))
+        fl_term = max(0.0, min(1.0, self.expected_floor / 56.0))
+        return (hp_term * 0.55) + (self.win_prob * 0.30) + (fl_term * 0.15)
+
 
 class OracleEvaluator:
     """学習済み SpireOracleNet を使って状態辞書リストを高速バッチ推論するクラス。"""

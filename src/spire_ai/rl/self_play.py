@@ -30,12 +30,13 @@ class SelfPlayConfig:
     workers: int = 12
     ascension_schedule: tuple[int, ...] = (0, 0, 5, 10, 15, 20)
     heart_on_a20: bool = True
-    nn_macro_weight: float = 0.65
-    nn_map_weight: float = 0.0      # マップ選択での NN 補助重み（0.0=DP先読み専任）
-    nn_battle_bonus: float = 0.0     # 戦闘 Top-K 接戦時の NN 再ランキング係数（既定0.0=分布ズレ防止）
-    nn_battle_top_k: int = 4         # 戦闘 NN 再評価の最大候補数
-    macro_temperature: float = 8.0   # Top-K ボルツマン探索温度（0 で貪欲）
-    macro_top_k: int = 3             # 探索対象とする上位候補数
+    nn_macro_weight: float = 0.72
+    nn_map_weight: float = 0.20     # マップ選択での NN Afterstate 重み
+    nn_battle_bonus: float = 0.0    # 戦闘 Top-K 接戦時の NN 再ランキング係数（0.0 で高速 C++ 先読み専任）
+    nn_battle_top_k: int = 4        # 戦闘 NN 再評価の最大候補数
+    macro_temperature: float = 8.0  # マクロ・マップの Top-K ボルツマン探索温度（0 で貪欲）
+    macro_top_k: int = 3            # マクロ探索対象とする上位候補数
+    battle_temperature: float = 0.0  # 戦闘接戦候補の探索温度（0 で C++ 最善手を厳密実行）
     det: int = 3                     # 収集時の戦闘決定化ワールド数
     elite_det: int = 4
     boss_det: int = 5
@@ -149,6 +150,7 @@ def _play_one_self_play_run(
 
     was_in_battle = False
     last_battle_turn = -1
+    turn_afterstate_samples = 0
     step_counter = 0
 
     while not env.is_done and step_counter < 6000:
@@ -162,7 +164,9 @@ def _play_one_self_play_run(
                 target_battle_hp[idx] = end_hp_ratio
             battle_indices.clear()
             last_battle_turn = -1
+            turn_afterstate_samples = 0
 
+        record_post_battle_afterstate = False
         if in_battle:
             b_state = env.get_state()
             if env.turn != last_battle_turn:
@@ -171,6 +175,7 @@ def _play_one_self_play_run(
                 target_battle_hp.append(0.0)
                 battle_mask.append(1.0)
                 last_battle_turn = env.turn
+                turn_afterstate_samples = 0
 
             is_boss = bool(b_state["battle"]["is_boss"])
             is_elite = bool(b_state["battle"]["is_elite"])
@@ -185,45 +190,40 @@ def _play_one_self_play_run(
                 rng_seed=(seed * 1000003 + step_counter * 9176 + 17) & 0xFFFFFFFFFFFFFFFF,
             )
             action_idx = search_out.best_action_index
-            # 接戦の上位候補がある戦闘場面では学習済み NN で Neural Reranking を行う
-            if (
-                evaluator is not None
-                and cfg.nn_battle_bonus > 0.0
-                and len(search_out.candidates) >= 2
-            ):
+            if len(search_out.candidates) >= 2 and (cfg.nn_battle_bonus > 0.0 or cfg.battle_temperature > 0.0):
+                record_post_battle_afterstate = (cfg.nn_battle_bonus > 0.0)
                 top_sc = search_out.candidates[0].mean_score
+                margin = max(80.0, cfg.nn_battle_bonus * 1.5)
                 close_cands = [
                     c for c in search_out.candidates[: cfg.nn_battle_top_k]
-                    if (top_sc - c.mean_score) <= 80.0
+                    if (top_sc - c.mean_score) <= margin
                 ]
                 if len(close_cands) >= 2:
-                    after_states = []
-                    for c in close_cands:
-                        sim = env.clone()
-                        sim.step(c.action_index)
-                        after_states.append(sim.get_state())
-                    preds = evaluator.evaluate_states(after_states)
-                    best_total = -1e18
-                    for c, p in zip(close_cands, preds):
-                        total = c.mean_score + (p.battle_hp_ratio * 0.6 + p.win_prob * 0.4) * cfg.nn_battle_bonus
-                        if total > best_total:
-                            best_total = total
-                            action_idx = c.action_index
+                    scored_battle: list[tuple[float, int]] = []
+                    if evaluator is not None and cfg.nn_battle_bonus > 0.0:
+                        after_states = []
+                        for c in close_cands:
+                            sim = env.clone()
+                            sim.step(c.action_index)
+                            aft_s = sim.get_state()
+                            aft_s["outcome"] = sim.outcome
+                            after_states.append(aft_s)
+                        preds = evaluator.evaluate_states(after_states)
+                        for c, p, aft_s in zip(close_cands, preds, after_states):
+                            total = c.mean_score + p.battle_value_for_afterstate(aft_s) * cfg.nn_battle_bonus
+                            scored_battle.append((total, c.action_index))
+                    else:
+                        scored_battle = [(c.mean_score, c.action_index) for c in close_cands]
+                    scored_battle.sort(key=lambda x: x[0], reverse=True)
+                    action_idx = _sample_softmax_topk(
+                        scored_battle,
+                        temperature=cfg.battle_temperature,
+                        top_k=len(scored_battle),
+                        rng=rng,
+                    )
         else:
             state = env.get_state()
-            if state["screen_state"] in (
-                "MAP_SCREEN",
-                "REWARDS",
-                "BOSS_RELIC_REWARDS",
-                "CARD_SELECT",
-                "REST_ROOM",
-                "SHOP_ROOM",
-                "EVENT_SCREEN",
-            ):
-                samples.append(encoder.encode(state))
-                target_battle_hp.append(0.0)
-                battle_mask.append(0.0)
-
+            legal_actions = env.get_legal_actions()
             scored = _score_macro_with_oracle(
                 env=env,
                 state=state,
@@ -239,9 +239,58 @@ def _play_one_self_play_run(
                 rng=rng,
             )
 
+            screen_name = state.get("screen_state", "")
+            if screen_name in (
+                "MAP_SCREEN",
+                "REWARDS",
+                "BOSS_RELIC_REWARDS",
+                "CARD_SELECT",
+                "REST_ROOM",
+                "SHOP_ROOM",
+                "EVENT_SCREEN",
+            ):
+                chosen_act = next((a for a in legal_actions if a.index == action_idx), None)
+                allow_map_aft = (screen_name == "MAP_SCREEN") and encoder.supports_map_features
+                aft_state = (
+                    build_sim_macro_afterstate(state, chosen_act, allow_map_afterstate=allow_map_aft)
+                    if chosen_act is not None
+                    else None
+                )
+                if screen_name == "MAP_SCREEN":
+                    # MAP_SCREEN の Pre-state は「直前に終えた部屋」を指し、推論時の Map Afterstate（「これから入る次部屋」）と
+                    # 部屋種別特徴の意味が逆転するため、必ず選択後の Map Afterstate を記録して推論分布と 100% 一致させる
+                    target_state = aft_state if aft_state is not None else state
+                    samples.append(encoder.encode(target_state))
+                    target_battle_hp.append(0.0)
+                    battle_mask.append(0.0)
+                else:
+                    # マクロ画面では基準状態 (base_pred 用) と、実際に選択した行動の Afterstate の双方を記録する
+                    samples.append(encoder.encode(state))
+                    target_battle_hp.append(0.0)
+                    battle_mask.append(0.0)
+                    if aft_state is not None and aft_state is not state:
+                        samples.append(encoder.encode(aft_state))
+                        target_battle_hp.append(0.0)
+                        battle_mask.append(0.0)
+
         was_in_battle = in_battle
+        prev_turn = env.turn if in_battle else -1
         env.step(action_idx)
         step_counter += 1
+
+        # 推論時の戦闘 Afterstate（1手実行後のターン途中盤面）と学習分布を完全一致させるため、
+        # 同一ターン内の複数候補選択後盤面も各ターン最大 2 サンプル記録する（ターン遷移時は次ループ先頭で記録される）
+        if (
+            record_post_battle_afterstate
+            and env.is_in_battle
+            and env.turn == prev_turn
+            and turn_afterstate_samples < 2
+        ):
+            samples.append(encoder.encode(env.get_state()))
+            battle_indices.append(len(samples) - 1)
+            target_battle_hp.append(0.0)
+            battle_mask.append(1.0)
+            turn_afterstate_samples += 1
 
     if battle_indices:
         end_hp_ratio = 0.0 if env.outcome == "LOSS" else max(0.0, min(1.0, env.cur_hp / max(1, env.max_hp)))

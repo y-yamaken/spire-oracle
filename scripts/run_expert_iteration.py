@@ -33,8 +33,8 @@ def curriculum_schedule(iteration: int, mode: str) -> tuple[int, ...]:
     if mode == "a20h":
         return (20,)
     if mode == "a20h_focus":
-        # A0/A10/A15 の勝利アンカーを保ちつつ半分以上を A20H に集中投下する後半戦用カリキュラム
-        return (0, 10, 15, 20, 20, 20) if iteration <= 3 else (10, 15, 20, 20, 20, 20)
+        # 全世代を通じて A0/A10/A15 の勝利アンカーを保ち（勝率バイアス崩壊を防止）、半分を A20H に集中投下する
+        return (0, 10, 15, 20, 20, 20)
     if mode == "mixed":
         return (0, 5, 10, 15, 20)
     # progressive（デフォルト）：序盤で A0 の勝利パターンを覚えつつ段階的に A20H 比重を引き上げる
@@ -62,7 +62,8 @@ def evaluate_arena(
     det: int,
     lookahead: int,
     eval_device: str = "auto",
-    nn_battle_bonus: float = 0.0,
+    nn_map_weight: float = 0.35,
+    nn_battle_bonus: float = 35.0,
 ) -> dict[str, Any]:
     """固定検証シード群（A0 + A20H）で候補モデルの実力を計測する。"""
     evaluator = _open_evaluator(checkpoint_path, eval_device)
@@ -76,6 +77,7 @@ def evaluate_arena(
             boss_lookahead_turns=max(lookahead, 2),
             target_heart=heart,
             nn_macro_weight=nn_weight,
+            nn_map_weight=nn_map_weight,
             nn_battle_bonus=nn_battle_bonus,
             record_trace=False,
         )
@@ -142,12 +144,17 @@ def main() -> None:
     parser.add_argument("--arena-runs", type=int, default=8, help="アリーナ検証ラン数（A0/A20H 各 N ラン）")
     parser.add_argument("--curriculum", type=str, default="progressive", choices=["progressive", "mixed", "a20h", "a20h_focus"])
     parser.add_argument("--seed-offset", type=int, default=0, help="自己対戦シードのオフセット（分散収集時の重複防止）")
-    parser.add_argument("--nn-weight", type=float, default=0.65, help="NN マクロ重み（アニーリング無効時の基準値）")
+    parser.add_argument("--nn-weight", type=float, default=0.72, help="NN マクロ重み（アニーリング無効時の基準値）")
     parser.add_argument("--anneal-nn-weight", action="store_true", help="世代進行に応じて補助輪を外しNN重みを段階的に引き上げる")
-    parser.add_argument("--min-nn-weight", type=float, default=0.55, help="アニーリング初期世代のNNマクロ重み")
-    parser.add_argument("--max-nn-weight", type=float, default=0.82, help="アニーリング最終世代のNNマクロ重み")
+    parser.add_argument("--min-nn-weight", type=float, default=0.65, help="アニーリング初期世代のNNマクロ重み")
+    parser.add_argument("--max-nn-weight", type=float, default=0.80, help="アニーリング最終世代のNNマクロ重み")
+    parser.add_argument("--nn-map-weight", type=float, default=0.20, help="マップルート選択の NN Afterstate 重み")
+    parser.add_argument("--anneal-map-weight", action="store_true", help="Gen1は0.0で正しいMap Afterstateを収集しGen2以降で段階開放する")
+    parser.add_argument("--min-map-weight", type=float, default=0.12, help="Gen2開始時のマップNN重み")
+    parser.add_argument("--max-map-weight", type=float, default=0.25, help="最終世代のマップNN重み")
     parser.add_argument("--nn-battle-bonus", type=float, default=0.0, help="戦闘接戦時の NN 再ランキング係数")
-    parser.add_argument("--temperature", type=float, default=8.0, help="自己対戦の Top-K 探索温度")
+    parser.add_argument("--temperature", type=float, default=8.0, help="自己対戦マクロ・マップの Top-K 探索温度")
+    parser.add_argument("--battle-temperature", type=float, default=0.0, help="自己対戦戦闘の接戦候補探索温度")
     parser.add_argument("--det", type=int, default=3, help="自己対戦・評価の戦闘決定化ワールド数")
     parser.add_argument("--epochs", type=int, default=16, help="1 世代あたりの最大エポック数")
     parser.add_argument("--batch-size", type=int, default=512, help="学習ミニバッチサイズ")
@@ -198,17 +205,23 @@ def main() -> None:
             shutil.copy2(args.init_ckpt, best_ckpt)
             print(f"[Init] 初期ベストモデルを配置しました: {args.init_ckpt} -> {best_ckpt}")
 
-        # 世代 0（ベースラインモデル）のアリーナ基準値を記録
+        # 世代 0（ベースラインモデル）のアリーナ基準値を記録（全世代と同一評価条件で公平比較）
+        arena_eval_nn_weight = args.max_nn_weight if args.anneal_nn_weight else args.nn_weight
+        arena_eval_map_weight = args.max_map_weight if args.anneal_map_weight else args.nn_map_weight
         if best_ckpt.exists() and not history:
             print("=== Gen 0（初期モデル）アリーナ基準計測 ===")
+            # 旧モデルは Map Afterstate 未学習のため Gen 0 基準は nn_map_weight=0.0 でも参考併記せず同一条件で計測する
             base_arena = evaluate_arena(
                 checkpoint_path=best_ckpt,
                 a0_seeds=a0_val_seeds,
                 a20_seeds=a20_val_seeds,
                 workers=args.workers,
-                nn_weight=args.nn_weight,
+                nn_weight=arena_eval_nn_weight,
                 det=args.det,
                 lookahead=1,
+                eval_device=args.eval_device,
+                nn_map_weight=arena_eval_map_weight,
+                nn_battle_bonus=args.nn_battle_bonus,
             )
             best_arena_score = float(base_arena["score"])
             _, buf_info = buffer.load_merged() if buffer.list_shards() else ({}, {"total_samples": 0, "unique_runs": 0})
@@ -231,17 +244,33 @@ def main() -> None:
                 f"score={base_arena['score']:.2f}"
             )
 
+    arena_eval_nn_weight = args.max_nn_weight if args.anneal_nn_weight else args.nn_weight
+    arena_eval_map_weight = args.max_map_weight if args.anneal_map_weight else args.nn_map_weight
     end_iter = start_iter + args.iterations - 1
     for it in range(start_iter, end_iter + 1):
         t_iter = time.perf_counter()
         schedule = curriculum_schedule(it, args.curriculum)
         if args.anneal_nn_weight:
-            # Gen 1 (モデル未学習) は 0、Gen 2 から段階的に min_nn_weight -> max_nn_weight へ引き上げて補助輪を減らす
-            progress = min(1.0, max(0.0, (it - 2) / max(1, end_iter - 2)))
+            denom = max(1, end_iter - start_iter)
+            progress = min(1.0, max(0.0, (it - start_iter) / denom))
             cur_nn_weight = round(args.min_nn_weight + (args.max_nn_weight - args.min_nn_weight) * progress, 3)
         else:
             cur_nn_weight = args.nn_weight
-        print(f"\n================ Expert Iteration Gen {it} (curriculum={schedule}, nn_weight={cur_nn_weight}) ================")
+
+        if args.anneal_map_weight:
+            if it == 1 and start_iter == 1:
+                cur_map_weight = 0.0
+            else:
+                m_denom = max(1, end_iter - max(2, start_iter))
+                m_prog = min(1.0, max(0.0, (it - max(2, start_iter)) / m_denom))
+                cur_map_weight = round(args.min_map_weight + (args.max_map_weight - args.min_map_weight) * m_prog, 3)
+        else:
+            cur_map_weight = args.nn_map_weight
+
+        print(
+            f"\n================ Expert Iteration Gen {it} "
+            f"(curriculum={schedule}, nn_macro={cur_nn_weight}, nn_map={cur_map_weight}, nn_battle={args.nn_battle_bonus}) ================"
+        )
 
         # 1. 最新ベストモデルで自己対戦データ生成（--fresh の Gen 1 はモデル未作成なので最新版探索＋ヒューリスティックで収集）
         use_best_for_sp = best_ckpt.exists() and (not args.fresh or it > 1 or bool(history))
@@ -252,8 +281,10 @@ def main() -> None:
             workers=args.workers,
             ascension_schedule=schedule,
             nn_macro_weight=cur_nn_weight if evaluator is not None else 0.0,
+            nn_map_weight=cur_map_weight if evaluator is not None else 0.0,
             nn_battle_bonus=args.nn_battle_bonus if evaluator is not None else 0.0,
             macro_temperature=args.temperature,
+            battle_temperature=args.battle_temperature,
             det=args.det,
             elite_det=max(args.det, 4),
             boss_det=max(args.det, 5),
@@ -301,16 +332,17 @@ def main() -> None:
             verbose=True,
         )
 
-        # 3. 固定アリーナ評価 & 昇格判定（Gating）
+        # 3. 固定アリーナ評価 & 昇格判定（Gating：全世代同一の評価重みで純粋なモデル改善を計測）
         arena = evaluate_arena(
             checkpoint_path=cand_ckpt,
             a0_seeds=a0_val_seeds,
             a20_seeds=a20_val_seeds,
             workers=args.workers,
-            nn_weight=cur_nn_weight,
+            nn_weight=arena_eval_nn_weight,
             det=args.det,
             lookahead=1,
             eval_device=args.eval_device,
+            nn_map_weight=arena_eval_map_weight,
             nn_battle_bonus=args.nn_battle_bonus,
         )
         promoted = float(arena["score"]) >= best_arena_score

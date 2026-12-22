@@ -83,7 +83,7 @@ class CommAdvisor:
         search_det: int = 8,
         search_lookahead: int = 1,
         nn_battle_bonus: float = 0.0,
-        nn_map_scale: float = 0.0,
+        nn_map_scale: float = 0.45,
     ) -> None:
         self.evaluator = evaluator
         self.macro = MacroStrategy(target_heart=target_heart)
@@ -742,12 +742,13 @@ class CommAdvisor:
             return None
 
         # 上位 K 候補（1位とスコア差 120 以内の接戦手）を SpireOracleNet でバッチ再評価（Neural Reranking）
-        nn_preds: dict[int, OraclePrediction] = {}
+        nn_preds: dict[int, tuple[OraclePrediction, dict[str, Any]]] = {}
         if self.evaluator is not None and self.nn_battle_bonus > 0.0 and len(matched) >= 2:
             top_score = float(matched[0][0].mean_score)
+            margin = max(120.0, self.nn_battle_bonus * 1.5)
             rerank_items: list[tuple[int, int]] = []  # (matched_idx, bits)
             for idx_m, (c, _) in enumerate(matched[: self.nn_battle_top_k]):
-                if top_score - float(c.mean_score) <= 120.0:
+                if top_score - float(c.mean_score) <= margin:
                     rerank_items.append((idx_m, int(c.bits)))
             if len(rerank_items) >= 2 and hasattr(spire_core, "simulate_battle_snapshot_afterstates"):
                 try:
@@ -760,21 +761,24 @@ class CommAdvisor:
                         sim_s = dict(state)
                         sim_s["cur_hp"] = int(aft["cur_hp"])
                         sim_s["max_hp"] = max(1, int(aft["max_hp"]))
+                        sim_s["outcome"] = str(aft["outcome"])
                         sim_s["in_battle"] = (aft["outcome"] == "UNDECIDED")
                         sim_s["battle"] = dict(aft["battle"])
                         after_states.append(sim_s)
                     preds = self.evaluator.evaluate_states(after_states)
-                    for (idx_m, _), p in zip(rerank_items, preds):
-                        nn_preds[idx_m] = p
+                    for (idx_m, _), p, sim_s in zip(rerank_items, preds, after_states):
+                        nn_preds[idx_m] = (p, sim_s)
                 except Exception as exc:
                     logger.debug("実機戦闘 NN 再ランキングをスキップ: %s", exc)
 
         ranked_rows: list[tuple[float, Any, CommAction, OraclePrediction | None]] = []
         for idx_m, (c, act) in enumerate(matched):
-            p = nn_preds.get(idx_m)
+            item = nn_preds.get(idx_m)
+            p: OraclePrediction | None = None
             nn_val = 0.0
-            if p is not None:
-                nn_val = (p.battle_hp_ratio * 0.6 + p.win_prob * 0.4) * self.nn_battle_bonus
+            if item is not None:
+                p, sim_s = item
+                nn_val = p.battle_value_for_afterstate(sim_s) * self.nn_battle_bonus
             ranked_rows.append((float(c.mean_score) + nn_val, c, act, p))
         ranked_rows.sort(key=lambda row: row[0], reverse=True)
 
