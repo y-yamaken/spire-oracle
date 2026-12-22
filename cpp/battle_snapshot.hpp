@@ -1002,12 +1002,20 @@ inline bool buildBattleContextFromSnapshot(
             }
         }
 
-        // ミニオンリーダー属性の自動復元（ボス/リーダー撃破時の即勝利判定に必須）
-        if (m.id == MonsterId::GREMLIN_LEADER ||
-            m.id == MonsterId::BRONZE_AUTOMATON ||
-            m.id == MonsterId::REPTOMANCER ||
-            m.id == MonsterId::THE_COLLECTOR ||
-            (m.id == MonsterId::AWAKENED_ONE && !m.hasStatus<MonsterStatus::CURIOSITY>())) {
+        // ミニオンリーダー属性と形態フラグの自動復元（ボス/リーダー撃破時の即勝利判定・蘇生重複防止に必須）
+        if (m.id == MonsterId::AWAKENED_ONE) {
+            const bool hasUnawakened = std::any_of(
+                sm.powers.begin(), sm.powers.end(),
+                [](const SnapshotPower &p) { return p.id == "Unawakened"; }
+            );
+            if (!m.halfDead && !hasUnawakened && !m.hasStatus<MonsterStatus::CURIOSITY>()) {
+                m.miscInfo = 1; // 既に第2形態へ蘇生済み
+                m.setHasStatus<MonsterStatus::MINION_LEADER>(true);
+            }
+        } else if (m.id == MonsterId::GREMLIN_LEADER ||
+                   m.id == MonsterId::BRONZE_AUTOMATON ||
+                   m.id == MonsterId::REPTOMANCER ||
+                   m.id == MonsterId::THE_COLLECTOR) {
             m.setHasStatus<MonsterStatus::MINION_LEADER>(true);
         }
 
@@ -1027,7 +1035,13 @@ inline bool buildBattleContextFromSnapshot(
         if (ri < 0) continue;
         const auto &sm = snap.monsters[ri];
         Monster &m = bc.monsters.arr[ci];
-        if (sm.alive && !sm.half_dead) {
+        if (sm.half_dead) {
+            if (m.id == MonsterId::AWAKENED_ONE) {
+                m.moveHistory[0] = MonsterMoveId::AWAKENED_ONE_REBIRTH;
+            } else if (m.id == MonsterId::DARKLING) {
+                m.moveHistory[0] = MonsterMoveId::DARKLING_REINCARNATE;
+            }
+        } else if (sm.alive) {
             const MonsterMoveId mv = matchMonsterMove(
                 bc, m, sm.is_attacking, sm.move_base_damage, sm.move_hits, sm.intent
             );

@@ -2057,6 +2057,49 @@ def test_act4_shop_ascenders_bane_and_heart_demon_form_preservation() -> None:
     assert all(c.command != "PLAY 1" for c in adv_hex.candidates)  # Hex中の無意味なDazed(PLAY 1)は除外
     assert adv_hex.best_command == "PLAY 2 0"  # Demon Form筋力ファーミングせず確実にリーサル(PLAY 2 0)を取る
 
+    # 5. Awakened One 第1形態(Unawakened/Curiosity所持, HP 1)に対して第2形態出現を嫌がってトドメを拒否せず撃破すること
+    awk_msg = json.loads(json.dumps(hex_msg))
+    awk_msg["game_state"]["act"] = 3
+    awk_msg["game_state"]["floor"] = 50
+    awk_msg["game_state"]["room_type"] = "MonsterRoomBoss"
+    awk_msg["game_state"]["relics"] = []
+    awk_msg["game_state"]["combat_state"]["player"] = {
+        "current_hp": 50, "max_hp": 80, "energy": 1, "block": 20, "powers": [{"id": "Strength", "amount": 4}],
+    }
+    awk_msg["game_state"]["combat_state"]["hand"] = [
+        {"id": "Defend_R", "name": "防御+", "upgrades": 1, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+        {"id": "Twin Strike", "name": "ツインストライク+", "upgrades": 1, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+    ]
+    awk_msg["game_state"]["combat_state"]["draw_pile"] = [
+        {"id": "Impervious", "name": "Impervious+", "upgrades": 1, "cost": 2},
+        {"id": "Shrug It Off", "name": "Shrug+", "upgrades": 1, "cost": 1},
+    ] * 4
+    awk_msg["game_state"]["combat_state"]["monsters"] = [
+        {
+            "id": "AwakenedOne", "name": "目覚めし者", "current_hp": 1, "max_hp": 300, "block": 0,
+            "is_gone": False, "half_dead": False, "intent": "ATTACK", "move_base_damage": 20, "move_hits": 1,
+            "powers": [{"id": "Unawakened", "amount": 1}, {"id": "Curiosity", "amount": 1}, {"id": "Regeneration", "amount": 10}],
+        }
+    ]
+    adv_awk = advisor.advise(awk_msg)
+    assert adv_awk.best_command == "PLAY 2 0"  # 第1形態HP 1を確実に倒して形態移行させる
+
+    # 6. 心臓が既にバフ済み(Strength +4 > 0)のバフターンでも、Disarmを過小評価せずBeat of Death(2)を越えてプレイすること
+    disarm_heart = json.loads(json.dumps(heart_msg))
+    disarm_heart["game_state"]["combat_state"]["player"] = {
+        "current_hp": 57, "max_hp": 80, "energy": 1, "block": 0, "powers": [],
+    }
+    disarm_heart["game_state"]["combat_state"]["hand"] = [
+        {"id": "Disarm", "name": "武装解除", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "SKILL"},
+    ]
+    disarm_heart["game_state"]["combat_state"]["monsters"][0]["powers"] = [
+        {"id": "Invincible", "amount": 200},
+        {"id": "BeatOfDeath", "amount": 2},
+        {"id": "Strength", "amount": 4},
+    ]
+    adv_disarm = advisor.advise(disarm_heart)
+    assert adv_disarm.best_command == "PLAY 1 0"  # ENDでパスせずDisarmで心臓の正の筋力を削る
+
 
 
 

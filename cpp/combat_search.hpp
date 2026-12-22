@@ -299,6 +299,8 @@ inline std::vector<search::Action> enumerateMultiCardSelectActions(const BattleC
     return out;
 }
 
+inline int calcTotalIncomingDamage(const BattleContext &bc);
+
 // 戦闘中の全合法手を列挙する（同一カード手札の重複は枝刈り）
 inline std::vector<search::Action> enumerateBattleActions(const BattleContext &bc) {
     std::vector<search::Action> actions;
@@ -350,6 +352,15 @@ inline std::vector<search::Action> enumerateBattleActions(const BattleContext &b
             // 1 ターン 45 枚以上の非攻撃 0 コスト無限空回りループ安全弁
             if (bc.player.cardsPlayedThisTurn >= 45 && c.getType() != CardType::ATTACK) {
                 continue;
+            }
+            // Panic Button は次ターン終了まで全ブロック獲得を封印する重い副作用があるため、
+            // 今ターンの敵攻撃を既に現在のブロックで完全に防ぎ切っている状態でのドロー誘発空撃ち自殺を防止
+            if (c.id == CardId::PANIC_BUTTON &&
+                !bc.player.hasStatus<PlayerStatus::BARRICADE>() &&
+                !bc.player.hasRelic<RelicId::CALIPERS>()) {
+                if (calcTotalIncomingDamage(bc) <= bc.player.block) {
+                    continue;
+                }
             }
 
             bool isUniqueAction = true;
@@ -499,7 +510,9 @@ inline int countFairyPotions(const BattleContext &bc) {
 
 // 探索開始時のプレイヤー残資源スナップショット（復活系リソースの自殺ハック防止・未プレイ主力焼却検出用）
 struct RootResources {
+    int turn = 0;
     int hp = 0;
+    int block = 0;
     int potions = 0;
     int fairies = 0;
     bool hasLizardTail = false;
@@ -507,6 +520,9 @@ struct RootResources {
     int liveAttacks = 0;
     int monsterPermStrSum = 0;
     int monsterArtifactSum = 0;
+    int enemyHpBlockSum = 0;
+    int tempStr = 0;
+    int tempDex = 0;
 };
 
 // 敵の今ターン予定被ダメージ合計を計算する
@@ -619,8 +635,13 @@ inline double evaluateBattleState(
         cfg.is_boss  ? 35.0 :
         cfg.is_elite ? 75.0 : 185.0;
     const int rootNonFairyCount = root.potions - root.fairies;
-    if (rootNonFairyCount >= bc.potionCapacity && !cfg.is_boss && !cfg.is_heart) {
-        potionValue *= 0.60; // ポーション枠満杯時は次報酬の溢れを防ぐため使用基準を緩和
+    // Act 4 盾槍戦（floorNum >= 54 のエリート戦＝次フロアが即心臓戦）で残 HP に余裕がある場合は、
+    // 数点の軽微な被弾を防ぐためだけに切り札ポーションを全消費して心臓戦へ丸腰で臨むのを防ぐ
+    if (cfg.is_elite && !cfg.is_heart && bc.floorNum >= 54 && root.hp >= 50) {
+        potionValue = std::max(potionValue, 165.0);
+    }
+    if (rootNonFairyCount >= bc.potionCapacity && !cfg.is_boss && !cfg.is_heart && bc.floorNum < 54) {
+        potionValue *= 0.60; // ポーション枠満杯時は次報酬の溢れを防ぐため使用基準を緩和（Act 4 盾槍戦は最終報酬後に心臓のみなので除外）
     }
     if (root.hp * 100 <= std::max(1, bc.player.maxHp) * 40 || root.hp <= 22) {
         potionValue *= 0.40; // HP 40% 以下または残 HP 22 以下の危機時は生存最優先で使用を許容
@@ -648,11 +669,14 @@ inline double evaluateBattleState(
     }
 
     if (bc.outcome == Outcome::PLAYER_LOSS) {
-        // 先読みホライゾン内で全候補が敗北になる苦境でも全手が完全同点になって先頭のポーションを空飲みしたり
-        // 主力パワーをFiend Fireで死に急ぎ焼却しないよう、生存ターン数・ポーション温存・敵残HP削りで厳密にタイブレークする
+        // 先読みホライゾン内で全候補が敗北になる苦境でも、20〜30ダメージ多く削るためにブロックを捨てて1〜2ターン早く自殺突撃しないよう、
+        // 「1ターンでも長く生き延びること（bc.turn * 120.0）」を最優先にしつつ、同ターン敗北間をポーション温存・敵残HP削りでタイブレークする
         double remEnemyHp = 0.0;
         for (int i = 0; i < bc.monsters.monsterCount; ++i) {
             const auto &m = bc.monsters.arr[i];
+            if (m.id == MonsterId::AWAKENED_ONE && m.miscInfo == 0 && !m.isDeadOrEscaped()) {
+                remEnemyHp += (bc.ascension >= 9 ? 320.0 : 300.0);
+            }
             if (!m.isDeadOrEscaped() && !m.isHalfDead()) {
                 remEnemyHp += m.curHp;
             }
@@ -664,7 +688,7 @@ inline double evaluateBattleState(
                 lossBurnPen += 25.0;
             }
         }
-        return -10000.0 + bc.turn * 8.0 + potionScore * 0.25 - remEnemyHp * 0.35 - lossBurnPen;
+        return -10000.0 + bc.turn * 120.0 + potionScore * 0.25 - remEnemyHp * 0.20 - lossBurnPen;
     }
 
     const double hpRatio = static_cast<double>(bc.player.curHp) / maxHp;
@@ -689,12 +713,28 @@ inline double evaluateBattleState(
     double score = hpScore;
 
     // 2. 敵の生存数・残 HP・脅威度ペナルティ
+    // 最終戦である心臓戦（cfg.is_heart）は次フロアへの HP 持ち越しが不要なうえ Invincible 200 キャップ＆無限スケーリングの
+    // ダメージレースであるため、安全圏（残 HP > 26）では Beat of Death の軽微な通行税を恐れず毎ターン着実に削る重みを用いる
+    const double enemyHpUnitWeight = (cfg.is_heart && bc.player.curHp > 26) ? 2.85 : 1.15;
     int aliveMonsters = 0;
     int totalEnemyHp = 0;
     double enemyThreat = 0.0;
     for (int i = 0; i < bc.monsters.monsterCount; ++i) {
         const auto &m = bc.monsters.arr[i];
-        if (m.isDeadOrEscaped() || m.isHalfDead()) {
+        if (m.isDeadOrEscaped()) {
+            continue;
+        }
+        // Awakened One の第 1 形態（miscInfo == 0）は撃破後に第 2 形態（HP 300/320）として蘇生するため、
+        // 潜在第 2 形態 HP を最初から計上して「トドメを刺すと HP 300 の敵が出現して大損に見えるホライゾン崖」を完全に防ぐ
+        if (m.id == MonsterId::AWAKENED_ONE && m.miscInfo == 0) {
+            const int stage2Hp = (bc.ascension >= 9) ? 320 : 300;
+            totalEnemyHp += stage2Hp;
+            enemyThreat += stage2Hp * enemyHpUnitWeight + 25.0;
+            if (!m.isHalfDead()) {
+                enemyThreat += 20.0; // 第 1 形態を撃破して形態移行させること自体を明確に前進評価
+            }
+        }
+        if (m.isHalfDead()) {
             continue;
         }
         ++aliveMonsters;
@@ -702,19 +742,21 @@ inline double evaluateBattleState(
         // 敵の残 HP（比率と絶対値の両方で削りを評価。瀕死を倒しきるのを強く促進）
         const double mMax = std::max(1, m.maxHp);
         const double mRatio = static_cast<double>(m.curHp) / mMax;
-        enemyThreat += m.curHp * 1.15 + m.block * 0.35 + mRatio * 25.0;
+        enemyThreat += m.curHp * enemyHpUnitWeight + m.block * 0.35 + mRatio * 25.0;
 
         // 敵に付いているデバフの恩恵
         if (m.vulnerable > 0) {
-            score += std::min(m.vulnerable, 4) * 3.5;
+            score += std::min(m.vulnerable, 4) * (cfg.is_heart ? 6.5 : 3.5);
         }
         if (m.weak > 0) {
-            score += std::min(m.weak, 4) * 4.0;
+            score += std::min(m.weak, 4) * (cfg.is_heart ? 6.5 : 4.0);
         }
-        // 敵の筋力上昇・スケーリングバフは大きな脅威、逆に Disarm / Malaise 等の永続筋力ダウンは連撃ボス・心臓で極めて高価値
+        // 敵の永続筋力（心臓戦では正のバフ中も負のデバフ中も連続した傾き 18.0 で評価し、バフ済み心臓への Disarm 過小評価を防ぐ）
         const int permMonsterStr = m.strength + m.getStatus<MonsterStatus::SHACKLED>();
         if (permMonsterStr > 0) {
-            const double strWeight = m.hasStatus<MonsterStatus::ENRAGE>() ? 9.5 : 5.0;
+            const double strWeight =
+                cfg.is_heart ? 18.0 :
+                (m.hasStatus<MonsterStatus::ENRAGE>() ? 9.5 : 5.0);
             enemyThreat += permMonsterStr * strWeight;
         } else if (permMonsterStr < 0) {
             const int hits = m.isAttacking() ? m.getMoveBaseDamage(bc).attackCount : 1;
@@ -881,8 +923,30 @@ inline double evaluateBattleState(
                     }
                 } else if (!hasCorruption) {
                     if (c.id == CardId::SPOT_WEAKNESS || c.id == CardId::ENTRENCH ||
+                        c.id == CardId::SECOND_WIND ||
+                        (cfg.is_heart && (c.id == CardId::SHOCKWAVE || c.id == CardId::FLAME_BARRIER)) ||
                         (c.id == CardId::LIMIT_BREAK && c.isUpgraded())) {
                         score -= 24.0 * remScale;
+                    }
+                } else {
+                    // Corruption 発動中にドロー効果のない純ブロック札を被ダメ 0 ターンにタダだから空撃ちして枯渇させるのを微調整で抑止
+                    // （実際に 1 点でもダメージ/Beat of Death を防ぐか Barricade があれば実利 +12〜+300 点が大きく上回るため自然にプレイされる）
+                    if (!bc.player.hasStatus<PlayerStatus::BARRICADE>() &&
+                        !bc.player.hasRelic<RelicId::CALIPERS>()) {
+                        switch (c.id) {
+                            case CardId::IMPERVIOUS:
+                            case CardId::PANIC_BUTTON:
+                                score -= 7.0;
+                                break;
+                            case CardId::DEFEND_RED:
+                            case CardId::POWER_THROUGH:
+                            case CardId::FLAME_BARRIER:
+                            case CardId::GHOSTLY_ARMOR:
+                                score -= 3.2;
+                                break;
+                            default:
+                                break;
+                        }
                     }
                 }
             }
@@ -992,12 +1056,13 @@ inline double evaluateBattleState(
     buffScore += permStr * 9.0;
     buffScore += permDex * 8.0;
 
+    const bool activeCorruption = bc.player.hasStatus<PlayerStatus::CORRUPTION>();
     buffScore += bc.player.getStatus<PlayerStatus::METALLICIZE>() * 7.0;
     buffScore += bc.player.getStatus<PlayerStatus::PLATED_ARMOR>() * 6.5;
     buffScore += bc.player.getStatus<PlayerStatus::DEMON_FORM>() * 26.0;
-    buffScore += bc.player.getStatus<PlayerStatus::FEEL_NO_PAIN>() * 11.0;
-    buffScore += bc.player.getStatus<PlayerStatus::DARK_EMBRACE>() * 20.0;
-    buffScore += bc.player.getStatus<PlayerStatus::EVOLVE>() * 14.0;
+    buffScore += bc.player.getStatus<PlayerStatus::FEEL_NO_PAIN>() * ((activeCorruption || cfg.is_heart) ? 17.0 : 11.0);
+    buffScore += bc.player.getStatus<PlayerStatus::DARK_EMBRACE>() * (activeCorruption ? 44.0 : 20.0);
+    buffScore += bc.player.getStatus<PlayerStatus::EVOLVE>() * (cfg.is_heart ? 26.0 : 14.0);
     buffScore += bc.player.getStatus<PlayerStatus::FIRE_BREATHING>() * 7.0;
     buffScore += bc.player.getStatus<PlayerStatus::JUGGERNAUT>() * 9.0;
     buffScore += bc.player.getStatus<PlayerStatus::BRUTALITY>() * 14.0;
@@ -1016,10 +1081,13 @@ inline double evaluateBattleState(
     const double maxBuffCredit = enemyThreat * 0.85 + 45.0;
     score += std::min(buffScore, maxBuffCredit);
 
-    // プレイヤーへのデバフ減点
+    // プレイヤーへのデバフ減点（No Block は次ターン防御不能の重大リスク）
     score -= std::min(bc.player.getStatus<PlayerStatus::VULNERABLE>(), 4) * 5.0;
     score -= std::min(bc.player.getStatus<PlayerStatus::WEAK>(), 4) * 4.5;
     score -= std::min(bc.player.getStatus<PlayerStatus::FRAIL>(), 4) * 4.5;
+    if (bc.player.hasStatus<PlayerStatus::NO_BLOCK>()) {
+        score -= std::min(bc.player.getStatus<PlayerStatus::NO_BLOCK>(), 3) * 35.0;
+    }
 
     // ポーション温存価値
     score += potionScore;
@@ -1032,6 +1100,7 @@ namespace detail {
 struct BeamNode {
     BattleContext bc;
     double score = -1e18;
+    double carryPenalty = 0.0; // ルートターンでの一時ポーション空飲み等の確定減点を先読み葉まで伝播
     std::vector<std::string> pv; // 最初のターンの読み筋のみ記録
 };
 
@@ -1047,7 +1116,7 @@ inline std::vector<BeamNode> expandSingleTurn(
     std::vector<BeamNode> finished;
     if (startNode.bc.outcome != Outcome::UNDECIDED) {
         BeamNode done = startNode;
-        done.score = evaluateBattleState(done.bc, root, cfg, false);
+        done.score = evaluateBattleState(done.bc, root, cfg, false) - done.carryPenalty;
         finished.push_back(std::move(done));
         return finished;
     }
@@ -1082,6 +1151,28 @@ inline std::vector<BeamNode> expandSingleTurn(
                 }
                 BeamNode child;
                 child.bc = node.bc;
+                child.carryPenalty = node.carryPenalty;
+                if (startTurn == root.turn &&
+                    act.getActionType() == search::ActionType::END_TURN &&
+                    countPotions(node.bc) < root.potions) {
+                    // ルートターンに Flex Potion / Speed Potion を飲んだのに与ダメ0/ブロック増加0のままターン終了する空飲みを厳密排除
+                    int curEnemyHpBlk = 0;
+                    for (int mIdx = 0; mIdx < node.bc.monsters.monsterCount; ++mIdx) {
+                        const auto &m = node.bc.monsters.arr[mIdx];
+                        if (!m.isDeadOrEscaped() && !m.isHalfDead()) {
+                            curEnemyHpBlk += m.curHp + m.block;
+                        }
+                    }
+                    const bool wastedFlexPotion =
+                        node.bc.player.getStatus<PlayerStatus::LOSE_STRENGTH>() > root.tempStr &&
+                        curEnemyHpBlk >= root.enemyHpBlockSum;
+                    const bool wastedSpeedPotion =
+                        node.bc.player.getStatus<PlayerStatus::LOSE_DEXTERITY>() > root.tempDex &&
+                        node.bc.player.block <= root.block;
+                    if (wastedFlexPotion || wastedSpeedPotion) {
+                        child.carryPenalty += 500.0;
+                    }
+                }
                 if (recordPv && node.pv.size() < 6) {
                     child.pv = node.pv;
                     child.pv.push_back(describeBattleAction(node.bc, act));
@@ -1092,18 +1183,18 @@ inline std::vector<BeamNode> expandSingleTurn(
                 if (child.bc.outcome != Outcome::UNDECIDED ||
                     child.bc.turn != startTurn ||
                     act.getActionType() == search::ActionType::END_TURN) {
-                    child.score = evaluateBattleState(child.bc, root, cfg, false);
+                    child.score = evaluateBattleState(child.bc, root, cfg, false) - child.carryPenalty;
                     finished.push_back(std::move(child));
                     continue;
                 }
 
                 if (isCardSelect) {
-                    child.score = evaluateBattleState(child.bc, root, cfg, true);
+                    child.score = evaluateBattleState(child.bc, root, cfg, true) - child.carryPenalty;
                     selectChildren.push_back(std::move(child));
                 } else {
                     const std::uint64_t h = hashBattleState(child.bc, false);
                     if (visitedTurnStates.insert(h).second) {
-                        child.score = evaluateBattleState(child.bc, root, cfg, true);
+                        child.score = evaluateBattleState(child.bc, root, cfg, true) - child.carryPenalty;
                         nextFrontier.push_back(std::move(child));
                     }
                 }
@@ -1158,13 +1249,13 @@ inline std::vector<BeamNode> expandSingleTurn(
             search::Action(search::ActionType::END_TURN).execute(node.bc);
             ++nodesExpanded;
         }
-        node.score = evaluateBattleState(node.bc, root, cfg, false);
+        node.score = evaluateBattleState(node.bc, root, cfg, false) - node.carryPenalty;
         finished.push_back(std::move(node));
     }
 
     if (finished.empty()) {
         BeamNode fallback = startNode;
-        fallback.score = evaluateBattleState(fallback.bc, root, cfg, false);
+        fallback.score = evaluateBattleState(fallback.bc, root, cfg, false) - fallback.carryPenalty;
         finished.push_back(std::move(fallback));
     }
 
@@ -1319,8 +1410,16 @@ inline SubtreeOutcome evaluateSubtreeMultiTurn(
 // メインエントリ：不完全情報・複数ターン先読み戦闘探索を実行する
 inline CombatSearchResult searchBattleDeterminized(
     const BattleContext &rootBc,
-    const CombatSearchConfig &cfg
+    const CombatSearchConfig &rawCfg
 ) {
+    CombatSearchConfig cfg = rawCfg;
+    if (cfg.is_heart) {
+        // 最終決戦である F56 心臓戦（1ランに最大1戦のみ）は探索予算を引き上げて 3T 周期読みの精度を最大化する
+        cfg.determinizations = std::max(cfg.determinizations, 8);
+        cfg.lookahead_turns = std::max(cfg.lookahead_turns, 3);
+        cfg.intra_turn_beam = std::max(cfg.intra_turn_beam, 24);
+        cfg.inter_turn_beam = std::max(cfg.inter_turn_beam, 5);
+    }
     CombatSearchResult result;
     result.determinizations = std::max(1, cfg.determinizations);
 
@@ -1361,15 +1460,19 @@ inline CombatSearchResult searchBattleDeterminized(
     }
     int rootMonsterPermStrSum = 0;
     int rootMonsterArtifactSum = 0;
+    int rootEnemyHpBlockSum = 0;
     for (int i = 0; i < rootBc.monsters.monsterCount; ++i) {
         const auto &m = rootBc.monsters.arr[i];
         if (!m.isDeadOrEscaped() && !m.isHalfDead()) {
             rootMonsterPermStrSum += m.strength + m.getStatus<MonsterStatus::SHACKLED>();
             rootMonsterArtifactSum += m.artifact;
+            rootEnemyHpBlockSum += m.curHp + m.block;
         }
     }
     const RootResources root{
+        rootBc.turn,
         rootBc.player.curHp,
+        rootBc.player.block,
         countPotions(rootBc),
         countFairyPotions(rootBc),
         rootBc.player.hasRelic<RelicId::LIZARD_TAIL>(),
@@ -1377,6 +1480,9 @@ inline CombatSearchResult searchBattleDeterminized(
         rootLiveAttacks,
         rootMonsterPermStrSum,
         rootMonsterArtifactSum,
+        rootEnemyHpBlockSum,
+        rootBc.player.getStatus<PlayerStatus::LOSE_STRENGTH>(),
+        rootBc.player.getStatus<PlayerStatus::LOSE_DEXTERITY>(),
     };
     const int rootTurn = rootBc.turn;
 
