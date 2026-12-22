@@ -243,22 +243,44 @@ inline std::vector<search::Action> enumerateMultiCardSelectActions(const BattleC
     }
 
     const int allHandMask = (1 << n) - 1;
+    const bool hasExhaustSynergy = (
+        bc.player.hasStatus<PlayerStatus::FEEL_NO_PAIN>() ||
+        bc.player.hasStatus<PlayerStatus::DARK_EMBRACE>() ||
+        bc.player.hasRelic<RelicId::CHARONS_ASHES>() ||
+        bc.player.hasRelic<RelicId::DEAD_BRANCH>()
+    );
     if (task == CardSelectTask::EXHAUST_MANY) {
         addUniqueMask(nonEtherealJunkMask);
         addUniqueMask(allJunkMask);
         addUniqueMask(nonEtherealJunkMask | starterMask);
-        if (bc.player.hasStatus<PlayerStatus::FEEL_NO_PAIN>() ||
-            bc.player.hasStatus<PlayerStatus::DARK_EMBRACE>() ||
-            bc.player.hasRelic<RelicId::CHARONS_ASHES>() ||
-            bc.player.hasRelic<RelicId::DEAD_BRANCH>()) {
+        if (hasExhaustSynergy) {
             addUniqueMask(allHandMask);
         }
         for (int i = 0; i < n; ++i) {
-            if (i > 0 && bc.cards.hand[i].id == bc.cards.hand[i - 1].id &&
-                bc.cards.hand[i].getUpgradeCount() == bc.cards.hand[i - 1].getUpgradeCount()) {
+            const auto &c = bc.cards.hand[i];
+            if (i > 0 && c.id == bc.cards.hand[i - 1].id &&
+                c.getUpgradeCount() == bc.cards.hand[i - 1].getUpgradeCount()) {
                 continue;
             }
-            addUniqueMask(1 << i);
+            const auto ct = c.getType();
+            const bool isDisposable = (
+                ct == CardType::STATUS || ct == CardType::CURSE || isStarterStrikeOrDefend(c.id)
+            );
+            // 廃棄シナジーが無いときは主力攻撃・パワー等を自ら Elixir で単体廃棄しない
+            if (isDisposable || hasExhaustSynergy) {
+                addUniqueMask(1 << i);
+            }
+        }
+        // 廃棄したい対象が 1 枚も無い場合：0 枚選択が合法なら 0 枚、必須選択なら合法な単体マスクへフォールバック
+        if (out.empty()) {
+            const search::Action zeroAct(search::ActionType::MULTI_CARD_SELECT, 0);
+            if (zeroAct.isValidAction(bc)) {
+                out.push_back(zeroAct);
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    addUniqueMask(1 << i);
+                }
+            }
         }
     } else if (task == CardSelectTask::GAMBLE) {
         addUniqueMask(allHandMask);
@@ -309,6 +331,26 @@ inline std::vector<search::Action> enumerateBattleActions(const BattleContext &b
                 !bc.player.hasRelic<RelicId::CHEMICAL_X>()) {
                 continue;
             }
+            // Chosen の Hex デバフ中に Medical Kit で Dazed を空撃ちすると新たな Dazed が山札に生成され無限ループになるのを防止
+            if (c.getType() == CardType::STATUS && bc.player.hasStatus<PlayerStatus::HEX>()) {
+                const bool dealsExhaustDamage = (
+                    bc.player.hasRelic<RelicId::CHARONS_ASHES>() ||
+                    bc.player.hasRelic<RelicId::DEAD_BRANCH>() ||
+                    (bc.player.hasStatus<PlayerStatus::FEEL_NO_PAIN>() &&
+                     bc.player.hasStatus<PlayerStatus::JUGGERNAUT>())
+                );
+                if (!dealsExhaustDamage) {
+                    const bool gainsUsefulBlock =
+                        bc.player.hasStatus<PlayerStatus::FEEL_NO_PAIN>() && bc.player.block < 80;
+                    if (!gainsUsefulBlock && c.id == CardId::DAZED) {
+                        continue;
+                    }
+                }
+            }
+            // 1 ターン 45 枚以上の非攻撃 0 コスト無限空回りループ安全弁
+            if (bc.player.cardsPlayedThisTurn >= 45 && c.getType() != CardType::ATTACK) {
+                continue;
+            }
 
             bool isUniqueAction = true;
             if (handIdx > 0) {
@@ -349,15 +391,50 @@ inline std::vector<search::Action> enumerateBattleActions(const BattleContext &b
         }
     }
 
-    // 2. ポーション使用行動
+    // 2. ポーション使用行動（効果を発揮できない空飲みは事前除外して探索ノイズと敗北同点浪費を防ぐ）
     const bool hasValidTarget = bc.monsters.getTargetableCount() > 0;
+    bool hasPlayableAttackNow = false;
+    bool hasPlayableSkillNow = false;
+    bool hasJunkInHandNow = false;
+    if (bc.isCardPlayAllowed()) {
+        for (int hIdx = 0; hIdx < bc.cards.cardsInHand; ++hIdx) {
+            const auto &hc = bc.cards.hand[hIdx];
+            const auto hType = hc.getType();
+            if (hType == CardType::STATUS || hType == CardType::CURSE) {
+                hasJunkInHandNow = true;
+            }
+            if (hc.canUseOnAnyTarget(bc)) {
+                if (hType == CardType::ATTACK) hasPlayableAttackNow = true;
+                if (hType == CardType::SKILL) hasPlayableSkillNow = true;
+            }
+        }
+    }
+    const bool hasExhaustPayoffNow = (
+        bc.player.hasStatus<PlayerStatus::FEEL_NO_PAIN>() ||
+        bc.player.hasStatus<PlayerStatus::DARK_EMBRACE>() ||
+        bc.player.hasRelic<RelicId::CHARONS_ASHES>() ||
+        bc.player.hasRelic<RelicId::DEAD_BRANCH>()
+    );
+
     for (int pIdx = 0; pIdx < bc.potionCapacity; ++pIdx) {
         const auto p = bc.potions[pIdx];
         if (p == Potion::EMPTY_POTION_SLOT) {
             continue;
         }
         if (p == Potion::FAIRY_POTION) {
-            // フェアリーポーションは破棄する意味がないため探索からは除外（実環境操作では別扱い可）
+            // フェアリーポーションは破棄する意味がないため探索からは除外
+            continue;
+        }
+        if (p == Potion::FLEX_POTION && !hasPlayableAttackNow) {
+            // 今ターンもう攻撃カードをプレイできない状態で Flex Potion（1ターン限定筋力+5）を空飲みしない
+            continue;
+        }
+        if (p == Potion::SPEED_POTION && !hasPlayableSkillNow) {
+            // 今ターンもうスキルをプレイできない状態で Speed Potion（1ターン限定敏捷+5）を空飲みしない
+            continue;
+        }
+        if (p == Potion::ELIXIR_POTION && !hasJunkInHandNow && !hasExhaustPayoffNow) {
+            // 手札に状態異常・呪いが無く廃棄シナジーも無いときに Elixir Potion で主力札を焼かない
             continue;
         }
         if (!potionRequiresTarget(p)) {
@@ -420,12 +497,16 @@ inline int countFairyPotions(const BattleContext &bc) {
     return cnt;
 }
 
-// 探索開始時のプレイヤー残資源スナップショット（復活系リソースの自殺ハック防止用）
+// 探索開始時のプレイヤー残資源スナップショット（復活系リソースの自殺ハック防止・未プレイ主力焼却検出用）
 struct RootResources {
     int hp = 0;
     int potions = 0;
     int fairies = 0;
     bool hasLizardTail = false;
+    int exhaustSize = 0;
+    int liveAttacks = 0;
+    int monsterPermStrSum = 0;
+    int monsterArtifactSum = 0;
 };
 
 // 敵の今ターン予定被ダメージ合計を計算する
@@ -567,7 +648,23 @@ inline double evaluateBattleState(
     }
 
     if (bc.outcome == Outcome::PLAYER_LOSS) {
-        return -10000.0 + bc.turn * 2.0;
+        // 先読みホライゾン内で全候補が敗北になる苦境でも全手が完全同点になって先頭のポーションを空飲みしたり
+        // 主力パワーをFiend Fireで死に急ぎ焼却しないよう、生存ターン数・ポーション温存・敵残HP削りで厳密にタイブレークする
+        double remEnemyHp = 0.0;
+        for (int i = 0; i < bc.monsters.monsterCount; ++i) {
+            const auto &m = bc.monsters.arr[i];
+            if (!m.isDeadOrEscaped() && !m.isHalfDead()) {
+                remEnemyHp += m.curHp;
+            }
+        }
+        double lossBurnPen = 0.0;
+        const int exSz = static_cast<int>(bc.cards.exhaustPile.size());
+        for (int i = std::max(0, root.exhaustSize); i < exSz; ++i) {
+            if (bc.cards.exhaustPile[i].getType() == CardType::POWER) {
+                lossBurnPen += 25.0;
+            }
+        }
+        return -10000.0 + bc.turn * 8.0 + potionScore * 0.25 - remEnemyHp * 0.35 - lossBurnPen;
     }
 
     const double hpRatio = static_cast<double>(bc.player.curHp) / maxHp;
@@ -593,6 +690,7 @@ inline double evaluateBattleState(
 
     // 2. 敵の生存数・残 HP・脅威度ペナルティ
     int aliveMonsters = 0;
+    int totalEnemyHp = 0;
     double enemyThreat = 0.0;
     for (int i = 0; i < bc.monsters.monsterCount; ++i) {
         const auto &m = bc.monsters.arr[i];
@@ -600,6 +698,7 @@ inline double evaluateBattleState(
             continue;
         }
         ++aliveMonsters;
+        totalEnemyHp += m.curHp;
         // 敵の残 HP（比率と絶対値の両方で削りを評価。瀕死を倒しきるのを強く促進）
         const double mMax = std::max(1, m.maxHp);
         const double mRatio = static_cast<double>(m.curHp) / mMax;
@@ -612,13 +711,15 @@ inline double evaluateBattleState(
         if (m.weak > 0) {
             score += std::min(m.weak, 4) * 4.0;
         }
-        // 敵の筋力上昇・スケーリングバフは大きな脅威、逆に Disarm / Malaise 等の永続筋力ダウンは恩恵
+        // 敵の筋力上昇・スケーリングバフは大きな脅威、逆に Disarm / Malaise 等の永続筋力ダウンは連撃ボス・心臓で極めて高価値
         const int permMonsterStr = m.strength + m.getStatus<MonsterStatus::SHACKLED>();
         if (permMonsterStr > 0) {
             const double strWeight = m.hasStatus<MonsterStatus::ENRAGE>() ? 9.5 : 5.0;
             enemyThreat += permMonsterStr * strWeight;
         } else if (permMonsterStr < 0) {
-            score += std::min(-permMonsterStr, 8) * 5.0;
+            const int hits = m.isAttacking() ? m.getMoveBaseDamage(bc).attackCount : 1;
+            const double disarmWeight = cfg.is_heart ? 18.0 : (hits >= 3 ? 11.0 : 5.0);
+            score += std::min(-permMonsterStr, 8) * disarmWeight;
         }
         if (m.hasStatus<MonsterStatus::RITUAL>()) {
             enemyThreat += m.getStatus<MonsterStatus::RITUAL>() * 10.0;
@@ -709,6 +810,102 @@ inline double evaluateBattleState(
     score -= scorePilePollution(bc.cards.drawPile);
     score -= scorePilePollution(bc.cards.discardPile);
 
+    // 2c. 長期戦（エリート・ボス・心臓：残敵HP >= 65）における主力カードの未プレイ焼却損失・完全火力枯渇防止
+    // True Grit+ / Burning Pact / Second Wind / Fiend Fire 等で基本 Strike/Defend や通常カードを圧縮するのは一切阻害せず（ペナルティ 0）、
+    // 未プレイの POWER・未プレイの Disarm・核となる主力打点/脆弱源を丸焼きにする悪手だけをピンポイントで抑止する
+    if (totalEnemyHp >= 65) {
+        const double remScale = std::min(2.0, static_cast<double>(totalEnemyHp) / 100.0);
+        const bool hasCorruption = bc.player.hasStatus<PlayerStatus::CORRUPTION>();
+
+        int curMonsterPermStrSum = 0;
+        int curMonsterArtifactSum = 0;
+        for (int i = 0; i < bc.monsters.monsterCount; ++i) {
+            const auto &m = bc.monsters.arr[i];
+            if (!m.isDeadOrEscaped() && !m.isHalfDead()) {
+                curMonsterPermStrSum += m.strength + m.getStatus<MonsterStatus::SHACKLED>();
+                curMonsterArtifactSum += m.artifact;
+            }
+        }
+        const bool disarmTookEffect =
+            (curMonsterPermStrSum < root.monsterPermStrSum) ||
+            (curMonsterArtifactSum < root.monsterArtifactSum);
+
+        const int exSz = static_cast<int>(bc.cards.exhaustPile.size());
+        for (int i = std::max(0, root.exhaustSize); i < exSz; ++i) {
+            const auto &c = bc.cards.exhaustPile[i];
+            const auto ctype = c.getType();
+            if (ctype == CardType::POWER) {
+                // パワーは通常プレイでは exhaustPile に入らないため 100% 未プレイ焼却
+                switch (c.id) {
+                    case CardId::DEMON_FORM:
+                    case CardId::CORRUPTION:
+                    case CardId::BARRICADE:
+                    case CardId::ECHO_FORM:
+                    case CardId::WRAITH_FORM:
+                    case CardId::DEVA_FORM:
+                        score -= 70.0 * remScale;
+                        break;
+                    case CardId::FEEL_NO_PAIN:
+                    case CardId::DARK_EMBRACE:
+                    case CardId::INFLAME:
+                    case CardId::EVOLVE:
+                    case CardId::METALLICIZE:
+                    case CardId::JUGGERNAUT:
+                    case CardId::RUPTURE:
+                        score -= 42.0 * remScale;
+                        break;
+                    default:
+                        score -= 18.0 * remScale;
+                        break;
+                }
+            } else if (ctype == CardType::ATTACK) {
+                // Strike や一般コモン攻撃の圧縮廃棄は一切罰しない（default は 0）
+                switch (c.id) {
+                    case CardId::WHIRLWIND:
+                    case CardId::BASH:
+                    case CardId::IMMOLATE:
+                    case CardId::UPPERCUT:
+                    case CardId::HEAVY_BLADE:
+                    case CardId::BLUDGEON:
+                    case CardId::RAMPAGE:
+                    case CardId::SEARING_BLOW:
+                        score -= 24.0 * remScale;
+                        break;
+                    default:
+                        break;
+                }
+            } else if (ctype == CardType::SKILL) {
+                if (c.id == CardId::DISARM) {
+                    if (!disarmTookEffect) {
+                        score -= 50.0 * remScale;
+                    }
+                } else if (!hasCorruption) {
+                    if (c.id == CardId::SPOT_WEAKNESS || c.id == CardId::ENTRENCH ||
+                        (c.id == CardId::LIMIT_BREAK && c.isUpgraded())) {
+                        score -= 24.0 * remScale;
+                    }
+                }
+            }
+        }
+
+        // 敵残 HP がまだ 80 以上あるのに生存デッキ全体の攻撃カードが 1 枚以下に全滅する真の火力詰みだけ防止
+        if (totalEnemyHp >= 80 && root.liveAttacks >= 2) {
+            int curLiveAttacks = 0;
+            for (int i = 0; i < bc.cards.cardsInHand; ++i) {
+                if (bc.cards.hand[i].getType() == CardType::ATTACK) ++curLiveAttacks;
+            }
+            for (const auto &c : bc.cards.drawPile) {
+                if (c.getType() == CardType::ATTACK) ++curLiveAttacks;
+            }
+            for (const auto &c : bc.cards.discardPile) {
+                if (c.getType() == CardType::ATTACK) ++curLiveAttacks;
+            }
+            if (curLiveAttacks < 2) {
+                score -= (2 - curLiveAttacks) * 35.0 * remScale;
+            }
+        }
+    }
+
     // 3. ターン途中での評価時は未軽減の被ダメージ見込みを減点し、ターン内一時バフも加点する
     if (midTurn) {
         const int incoming = calcTotalIncomingDamage(bc);
@@ -787,32 +984,37 @@ inline double evaluateBattleState(
     }
 
     // 4. プレイヤーの永続スケーリング・パワー価値（短期探索の近視眼を防ぐ）
-    const int permStr = bc.player.strength - bc.player.getStatus<PlayerStatus::LOSE_STRENGTH>();
-    const int permDex = bc.player.dexterity - bc.player.getStatus<PlayerStatus::LOSE_DEXTERITY>();
-    score += permStr * 9.0;
-    score += permDex * 8.0;
+    // ※ 戦闘終了時に消滅するバフ群が「残っている敵の脅威」を上回って敵をわざと殺さず無限にバフを稼ぐ
+    //    報酬ハッキング（Demon Form 筋力ファーミング等）を起こさないよう、残敵脅威に応じた上限キャップを設ける
+    const int permStr = std::clamp(bc.player.strength - bc.player.getStatus<PlayerStatus::LOSE_STRENGTH>(), -20, 20);
+    const int permDex = std::clamp(bc.player.dexterity - bc.player.getStatus<PlayerStatus::LOSE_DEXTERITY>(), -20, 20);
+    double buffScore = 0.0;
+    buffScore += permStr * 9.0;
+    buffScore += permDex * 8.0;
 
-    score += bc.player.getStatus<PlayerStatus::METALLICIZE>() * 7.0;
-    score += bc.player.getStatus<PlayerStatus::PLATED_ARMOR>() * 6.5;
-    score += bc.player.getStatus<PlayerStatus::DEMON_FORM>() * 26.0;
-    score += bc.player.getStatus<PlayerStatus::FEEL_NO_PAIN>() * 11.0;
-    score += bc.player.getStatus<PlayerStatus::DARK_EMBRACE>() * 20.0;
-    score += bc.player.getStatus<PlayerStatus::EVOLVE>() * 14.0;
-    score += bc.player.getStatus<PlayerStatus::FIRE_BREATHING>() * 7.0;
-    score += bc.player.getStatus<PlayerStatus::JUGGERNAUT>() * 9.0;
-    score += bc.player.getStatus<PlayerStatus::BRUTALITY>() * 14.0;
-    score += bc.player.getStatus<PlayerStatus::COMBUST>() * 8.0;
-    score += bc.player.getStatus<PlayerStatus::RUPTURE>() * 10.0;
-    score += bc.player.getStatus<PlayerStatus::BUFFER>() * 18.0;
-    score += bc.player.getStatus<PlayerStatus::INTANGIBLE>() * 25.0;
-    score += bc.player.artifact * 7.0;
+    buffScore += bc.player.getStatus<PlayerStatus::METALLICIZE>() * 7.0;
+    buffScore += bc.player.getStatus<PlayerStatus::PLATED_ARMOR>() * 6.5;
+    buffScore += bc.player.getStatus<PlayerStatus::DEMON_FORM>() * 26.0;
+    buffScore += bc.player.getStatus<PlayerStatus::FEEL_NO_PAIN>() * 11.0;
+    buffScore += bc.player.getStatus<PlayerStatus::DARK_EMBRACE>() * 20.0;
+    buffScore += bc.player.getStatus<PlayerStatus::EVOLVE>() * 14.0;
+    buffScore += bc.player.getStatus<PlayerStatus::FIRE_BREATHING>() * 7.0;
+    buffScore += bc.player.getStatus<PlayerStatus::JUGGERNAUT>() * 9.0;
+    buffScore += bc.player.getStatus<PlayerStatus::BRUTALITY>() * 14.0;
+    buffScore += bc.player.getStatus<PlayerStatus::COMBUST>() * 8.0;
+    buffScore += bc.player.getStatus<PlayerStatus::RUPTURE>() * 10.0;
+    buffScore += bc.player.getStatus<PlayerStatus::BUFFER>() * 18.0;
+    buffScore += bc.player.getStatus<PlayerStatus::INTANGIBLE>() * 25.0;
+    buffScore += bc.player.artifact * 7.0;
 
     if (bc.player.hasStatus<PlayerStatus::BARRICADE>()) {
-        score += 28.0 + std::min(bc.player.block, 60) * 1.2;
+        buffScore += 28.0 + std::min(bc.player.block, 60) * 1.2;
     }
     if (bc.player.hasStatus<PlayerStatus::CORRUPTION>()) {
-        score += 28.0;
+        buffScore += 28.0;
     }
+    const double maxBuffCredit = enemyThreat * 0.85 + 45.0;
+    score += std::min(buffScore, maxBuffCredit);
 
     // プレイヤーへのデバフ減点
     score -= std::min(bc.player.getStatus<PlayerStatus::VULNERABLE>(), 4) * 5.0;
@@ -1147,11 +1349,34 @@ inline CombatSearchResult searchBattleDeterminized(
     }
 
     const int numActions = static_cast<int>(rootActions.size());
+    int rootLiveAttacks = 0;
+    for (int i = 0; i < rootBc.cards.cardsInHand; ++i) {
+        if (rootBc.cards.hand[i].getType() == CardType::ATTACK) ++rootLiveAttacks;
+    }
+    for (const auto &c : rootBc.cards.drawPile) {
+        if (c.getType() == CardType::ATTACK) ++rootLiveAttacks;
+    }
+    for (const auto &c : rootBc.cards.discardPile) {
+        if (c.getType() == CardType::ATTACK) ++rootLiveAttacks;
+    }
+    int rootMonsterPermStrSum = 0;
+    int rootMonsterArtifactSum = 0;
+    for (int i = 0; i < rootBc.monsters.monsterCount; ++i) {
+        const auto &m = rootBc.monsters.arr[i];
+        if (!m.isDeadOrEscaped() && !m.isHalfDead()) {
+            rootMonsterPermStrSum += m.strength + m.getStatus<MonsterStatus::SHACKLED>();
+            rootMonsterArtifactSum += m.artifact;
+        }
+    }
     const RootResources root{
         rootBc.player.curHp,
         countPotions(rootBc),
         countFairyPotions(rootBc),
         rootBc.player.hasRelic<RelicId::LIZARD_TAIL>(),
+        static_cast<int>(rootBc.cards.exhaustPile.size()),
+        rootLiveAttacks,
+        rootMonsterPermStrSum,
+        rootMonsterArtifactSum,
     };
     const int rootTurn = rootBc.turn;
 

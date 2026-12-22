@@ -566,10 +566,25 @@ class MacroStrategy:
 
     def _decide_shop(self, state: dict[str, Any], actions: list[LegalAction]) -> MacroDecision:
         deck = state.get("deck", [])
-        curse_cnt = sum(1 for c in deck if int(c.get("type", -1)) == 3)
+        act = int(state.get("act", 1))
+        gold = int(state.get("gold", 0))
+        unremovable_curses = {"Ascender's Bane", "Curse of the Bell", "Necronomicurse"}
+        curse_set = {
+            "Clumsy", "Decay", "Doubt", "Injury", "Normality",
+            "Pain", "Parasite", "Pride", "Regret", "Shame", "Writhe",
+        }
+        # Ascender's Bane 等の削除不能呪いを誤カウントしない（A10+で毎回削除暴走するバグの防止）
+        removable_curse_cnt = sum(
+            1 for c in deck
+            if _clean_card_name(str(c.get("name", ""))) not in unremovable_curses
+            and (_clean_card_name(str(c.get("name", ""))) in curse_set or int(c.get("type", -1)) == 3)
+        )
         strike_cnt = sum(1 for c in deck if _clean_card_name(c["name"]) == "Strike")
         shop = state.get("shop", {})
         remove_cost = int(shop.get("remove_cost", 75))
+        potions = state.get("potions", [])
+        cap = int(state.get("potion_capacity", 3))
+        is_final_shop = (act >= 4)
 
         scored: list[MacroCandidate] = []
         for a in actions:
@@ -577,29 +592,51 @@ class MacroStrategy:
             if lbl.startswith("Enter Shop"):
                 scored.append(MacroCandidate(a.index, lbl, 95.0, "ショップに入って品揃えを確認"))
             elif lbl.startswith("Leave Shop") or lbl.startswith("Proceed"):
-                scored.append(MacroCandidate(a.index, lbl, 70.0, "無理に買わずゴールド温存"))
+                # Act 4 最終ショップではゴールドを残しても無価値なため退店基準を引き下げて戦力へ使い切る
+                leave_sc = 50.0 if is_final_shop else 70.0
+                rsn = "最終ショップ購入完了" if is_final_shop else "無理に買わずゴールド温存"
+                scored.append(MacroCandidate(a.index, lbl, leave_sc, rsn))
             elif lbl.startswith("Remove Card"):
-                if curse_cnt > 0:
-                    scored.append(MacroCandidate(a.index, lbl, 115.0, "呪い削除は最優先"))
+                if removable_curse_cnt > 0:
+                    scored.append(MacroCandidate(a.index, lbl, 115.0, "削除可能な呪い除去を最優先"))
+                elif is_final_shop and len(potions) < cap and gold - remove_cost < 80:
+                    # Act 4 最終ショップではポーション枠が空いているならカード1枚削除より切り札ポーション補充を優先
+                    scored.append(MacroCandidate(a.index, lbl, 58.0, "最終ショップはポーション・戦力補充を優先"))
                 elif strike_cnt >= 3 and remove_cost <= 100:
                     scored.append(MacroCandidate(a.index, lbl, 88.0, f"Strike削除でデッキ圧縮 ({remove_cost}g)"))
+                elif strike_cnt >= 1 and is_final_shop:
+                    scored.append(MacroCandidate(a.index, lbl, 68.0, f"最終ショップ残金でStrike削除 ({remove_cost}g)"))
                 else:
                     scored.append(MacroCandidate(a.index, lbl, 60.0, "削除コストに対して温存寄り"))
             elif lbl.startswith("Buy Card:"):
-                # "Buy Card: Shrug It Off (54g)" または "Buy Card: Shrug It Off [受け流し] (54g)" からカード名を抽出
                 body = lbl.replace("Buy Card:", "").strip()
                 card_part = body.rsplit("(", 1)[0].split("[", 1)[0].strip()
                 upgraded = card_part.endswith("+")
                 cscore, reason = score_card_for_deck(card_part, upgraded, state)
-                # ショップ購入は強カードのみ（基準76以上）
-                scored.append(MacroCandidate(a.index, lbl, cscore - 4.0, f"購入検討 ({reason})"))
+                disc = 0.0 if is_final_shop else 4.0
+                scored.append(MacroCandidate(a.index, lbl, cscore - disc, f"購入検討 ({reason})"))
             elif lbl.startswith("Buy Relic:"):
-                scored.append(MacroCandidate(a.index, lbl, 80.0, "ショップレリックで永続強化"))
+                r_sc = 92.0 if is_final_shop else 80.0
+                scored.append(MacroCandidate(a.index, lbl, r_sc, "ショップレリックで永続強化"))
             elif lbl.startswith("Buy Potion:"):
-                potions = state.get("potions", [])
-                cap = int(state.get("potion_capacity", 3))
-                if len(potions) < cap and int(state.get("act", 1)) >= 2:
-                    scored.append(MacroCandidate(a.index, lbl, 73.0, "エリート/ボス対策のポーション補充"))
+                if len(potions) < cap:
+                    if is_final_shop:
+                        low_p = lbl.lower()
+                        is_top_pot = any(
+                            k in low_p
+                            for k in (
+                                "fairy", "ghost", "cultist", "strength", "dexterity", "ancient",
+                                "gambler", "swift", "power", "fire", "explosive", "block",
+                                "fear", "weak", "duplication", "memories", "heart of iron",
+                                "妖精", "幽霊", "狂信者", "筋力", "敏捷", "古代", "ギャンブラー", "迅速", "火炎", "ブロック",
+                            )
+                        )
+                        p_sc = 96.0 if is_top_pot else 86.0
+                        scored.append(MacroCandidate(a.index, lbl, p_sc, "Act4最終決戦用にポーション枠を満タン補充"))
+                    elif act >= 2:
+                        scored.append(MacroCandidate(a.index, lbl, 73.0, "エリート/ボス対策のポーション補充"))
+                    else:
+                        scored.append(MacroCandidate(a.index, lbl, 45.0, "ポーション購入は保留"))
                 else:
                     scored.append(MacroCandidate(a.index, lbl, 45.0, "ポーション購入は保留"))
             else:
@@ -813,9 +850,10 @@ class MacroStrategy:
                     scored.append(MacroCandidate(a.index, a.label, 30.0, "残フロアでの育成・報酬回収を優先"))
                     continue
 
-            # 3. HP / MaxHP / Gold の経済価値
+            # 3. HP / MaxHP / Gold の経済価値（Act 1 エリート前の連続自傷リスクを適切に反映）
             if hp_delta != 0:
-                score += hp_delta * hp_unit
+                act1_self_dmg_mult = 1.25 if (act == 1 and floor_num <= 12 and hp_delta < 0) else 1.0
+                score += hp_delta * hp_unit * act1_self_dmg_mult
                 if hp_delta < 0 and new_hp < 26:
                     score -= (26 - new_hp) * 1.65
                 notes.append(f"HP{hp_delta:+d}")
@@ -921,10 +959,10 @@ class MacroStrategy:
                         else:
                             if cname == "Normality":
                                 c_pen = 55.0
-                            elif cname in ("Pain", "Regret", "Writhe"):
+                            elif cname in ("Pain", "Regret", "Writhe", "Doubt"):
                                 c_pen = 34.0
                             else:
-                                c_pen = 26.0
+                                c_pen = 27.0
                             if has_periapt:
                                 c_pen -= 7.0
                             score -= c_pen

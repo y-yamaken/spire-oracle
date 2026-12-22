@@ -1952,6 +1952,113 @@ def test_zero_energy_whirlwind_pruning_and_pyramid_wound_handling() -> None:
     assert any("EXHAUST_ONE (1)" in step for step in top_tg.pv)
 
 
+def test_act4_shop_ascenders_bane_and_heart_demon_form_preservation() -> None:
+    """A20ショップでAscender's Baneを呪い削除暴走せず、心臓戦でFiend FireがDemon Form+を丸焼きにせず、E=0でFlex Potionを空飲みしないこと。"""
+    advisor = CommAdvisor(evaluator=None, target_heart=True, use_cpp_search=True, search_det=4, search_lookahead=2)
+
+    # 1. Act 4 最終ショップ: Ascender's Bane しか無いデッキで 120g 削除より切り札ポーション補充を優先すること
+    shop_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["choose", "leave"],
+        "game_state": {
+            "act": 4, "floor": 54, "ascension_level": 20, "current_hp": 80, "max_hp": 85, "gold": 150,
+            "room_type": "ShopRoom", "screen_type": "SHOP_SCREEN",
+            "choice_list": ["purge", "筋力ポーション"],
+            "screen_state": {
+                "purge_cost": 120,
+                "cards": [],
+                "relics": [],
+                "potions": [{"id": "Strength Potion", "name": "筋力ポーション", "price": 55}],
+            },
+            "keys": {"ruby": True, "emerald": True, "sapphire": True},
+            "deck": [
+                {"id": "AscendersBane", "name": "Ascender's Bane", "upgrades": 0, "type": "CURSE"},
+                {"id": "Defend_R", "name": "Defend", "upgrades": 0, "type": "SKILL"},
+            ],
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [{"id": "Potion Slot", "name": "Potion Slot"}],
+        },
+    }
+    adv_shop = advisor.advise(shop_msg)
+    assert adv_shop.best_command == "CHOOSE 1"  # purge(CHOOSE 0)ではなくStrength Potion(CHOOSE 1)を買う
+
+    # 2. 心臓戦バフターン(In=0, E=3): Fiend Fireで手札のDemon Form+を焼き捨てず、Demon Form+を展開すること
+    heart_msg = {
+        "in_game": True,
+        "ready_for_command": True,
+        "available_commands": ["play", "potion", "end"],
+        "game_state": {
+            "act": 4, "floor": 56, "ascension_level": 20, "current_hp": 75, "max_hp": 80, "gold": 20,
+            "room_type": "MonsterRoomBoss", "screen_type": "NONE", "keys": {},
+            "deck": [],
+            "relics": [{"id": "Burning Blood", "name": "Burning Blood", "counter": -1}],
+            "potions": [
+                {"id": "SteroidPotion", "name": "フレックスポーション", "can_use": True, "requires_target": False},
+            ],
+            "combat_state": {
+                "turn": 3,
+                "player": {"current_hp": 75, "max_hp": 80, "energy": 3, "block": 10, "powers": []},
+                "hand": [
+                    {"id": "Fiend Fire", "name": "悪魔の炎", "upgrades": 1, "cost": 2, "is_playable": True, "has_target": True, "type": "ATTACK"},
+                    {"id": "Demon Form", "name": "悪魔化+", "upgrades": 1, "cost": 3, "is_playable": True, "has_target": False, "type": "POWER"},
+                    {"id": "Defend_R", "name": "防御", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": False, "type": "SKILL"},
+                ],
+                "draw_pile": [
+                    {"id": "Impervious", "name": "Impervious+", "upgrades": 1, "cost": 2},
+                    {"id": "Shrug It Off", "name": "Shrug+", "upgrades": 1, "cost": 1},
+                ] * 3,
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "monsters": [
+                    {
+                        "id": "CorruptHeart", "name": "腐敗の心臓", "current_hp": 720, "max_hp": 800, "block": 0,
+                        "is_gone": False, "half_dead": False, "intent": "BUFF", "move_base_damage": -1, "move_hits": 0,
+                        "powers": [{"id": "Invincible", "amount": 200}, {"id": "BeatOfDeath", "amount": 2}],
+                    }
+                ],
+            },
+        },
+    }
+    adv_heart = advisor.advise(heart_msg)
+    assert adv_heart.best_command == "PLAY 2"  # Fiend Fire(PLAY 1 0)でDemon Form+を焼かずPLAY 2で場に出す
+
+    # 3. エナジー0で使用可能攻撃が無いとき、Flex Potion (POTION use 0) を空飲みしないこと
+    heart_msg["game_state"]["combat_state"]["player"]["energy"] = 0
+    heart_msg["game_state"]["combat_state"]["hand"] = [
+        {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": False, "has_target": True, "type": "ATTACK"},
+    ]
+    adv_no_atk = advisor.advise(heart_msg)
+    assert adv_no_atk.best_command == "END"
+
+    # 4. Hex + Medical Kit 所持時に効果のない Dazed 空撃ち無限ループをせず、また高筋力バフ時も瀕死の敵にトドメを刺すこと
+    hex_msg = json.loads(json.dumps(heart_msg))
+    hex_msg["game_state"]["act"] = 2
+    hex_msg["game_state"]["floor"] = 28
+    hex_msg["game_state"]["room_type"] = "MonsterRoom"
+    hex_msg["game_state"]["relics"] = [{"id": "Medical Kit", "name": "Medical Kit", "counter": -1}]
+    hex_msg["game_state"]["potions"] = []
+    hex_msg["game_state"]["combat_state"]["player"] = {
+        "current_hp": 50, "max_hp": 80, "energy": 1, "block": 20,
+        "powers": [{"id": "Hex", "amount": 1}, {"id": "Demon Form", "amount": 3}, {"id": "Strength", "amount": 18}],
+    }
+    hex_msg["game_state"]["combat_state"]["hand"] = [
+        {"id": "Dazed", "name": "めまい", "upgrades": 0, "cost": -2, "is_playable": True, "has_target": False, "type": "STATUS"},
+        {"id": "Strike_R", "name": "ストライク", "upgrades": 0, "cost": 1, "is_playable": True, "has_target": True, "type": "ATTACK"},
+    ]
+    hex_msg["game_state"]["combat_state"]["monsters"] = [
+        {
+            "id": "Chosen", "name": "選ばれし者", "current_hp": 10, "max_hp": 98, "block": 0,
+            "is_gone": False, "half_dead": False, "intent": "DEBUFF", "move_base_damage": -1, "move_hits": 0,
+            "powers": [],
+        }
+    ]
+    adv_hex = advisor.advise(hex_msg)
+    assert all(c.command != "PLAY 1" for c in adv_hex.candidates)  # Hex中の無意味なDazed(PLAY 1)は除外
+    assert adv_hex.best_command == "PLAY 2 0"  # Demon Form筋力ファーミングせず確実にリーサル(PLAY 2 0)を取る
+
+
+
 
 
 
