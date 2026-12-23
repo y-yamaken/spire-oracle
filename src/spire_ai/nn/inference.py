@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import queue
 import threading
@@ -29,6 +30,17 @@ class OraclePrediction:
         """勝率と到達進捗を統合した総合スコア（0..100 スケール）。"""
         return (self.win_prob * 65.0) + ((self.expected_floor / 56.0) * 35.0)
 
+    @property
+    def logit_combined_value(self) -> float:
+        """低勝率帯 (A20H: p≈0.03) でのシグモイド飽和による感度消失を防ぐ対数オッズ統合価値。
+
+        p=0.5 近傍 (A0) での傾き d(65*p)/d(logit) = 65 * 0.25 = 16.25 に一致させているため、
+        A0 では従来の combined_value と同じスケール感度を保ちつつ、A20H でもオッズ改善を等感度に評価できる。
+        """
+        p = max(1e-4, min(1.0 - 1e-4, self.win_prob))
+        logit = max(-4.5, min(4.5, math.log(p / (1.0 - p))))
+        return 50.0 + (logit * 16.25) + ((self.expected_floor / 56.0) * 35.0)
+
     def battle_value_for_afterstate(self, after_state: dict[str, Any]) -> float:
         """戦闘 1 手後状態（継続中・勝利確定・敗北確定のいずれにも対応）の統合 NN 価値 (0..1) を返す。"""
         if bool(after_state.get("in_battle", True)):
@@ -43,6 +55,59 @@ class OraclePrediction:
                 hp_term = max(0.0, min(1.0, cur_hp / max_hp))
         fl_term = max(0.0, min(1.0, self.expected_floor / 56.0))
         return (hp_term * 0.55) + (self.win_prob * 0.30) + (fl_term * 0.15)
+
+
+def blend_macro_scores(
+    nn_values: list[float],
+    heur_values: list[float],
+    w_nn: float,
+    nn_tau: float = 3.5,
+    heur_tau: float = 25.0,
+    base_win_prob: float | None = None,
+    w_direct: float | None = None,
+) -> list[float]:
+    """NN Afterstate 価値とヒューリスティック評価を同一スケール (0..100) に正規化してブレンドする。
+
+    base_win_prob が与えられた場合は、ベルヌーイ分散 α = 4 * p0 * (1 - p0) ∈ [0, 1] に基づく
+    分散適応型ブレンド (Variance-Adaptive Blending) を行う:
+    - p0 ≈ 0.5 (α ≈ 1.0) の非飽和領域では自然な確率スパンを持つ直接価値ブレンドを優先し、
+    - p0 ≈ 0.03 (α ≈ 0.11) のシグモイド飽和領域 (高難度サバイバル局面) では潰れた確率差を
+      ソフトスパン正規化 (nn_tau, heur_tau) で自動復元する。
+    """
+    if not nn_values or len(nn_values) != len(heur_values):
+        return list(heur_values)
+    if len(nn_values) == 1:
+        return [50.0]
+
+    nn_min, nn_max = min(nn_values), max(nn_values)
+    nn_denom = max(nn_max - nn_min, max(1e-5, nn_tau))
+
+    h_min, h_max = min(heur_values), max(heur_values)
+    h_span_raw = h_max - h_min
+    h_denom_soft = max(h_span_raw, max(1e-5, heur_tau))
+
+    alpha = 0.0
+    if base_win_prob is not None:
+        p0 = max(0.0, min(1.0, float(base_win_prob)))
+        alpha = max(0.0, min(1.0, 4.0 * p0 * (1.0 - p0)))
+    wd = w_nn if w_direct is None else w_direct
+
+    out: list[float] = []
+    for nv, hv in zip(nn_values, heur_values):
+        nn_norm = ((nv - nn_min) / nn_denom) * 100.0
+        h_soft = ((hv - h_min) / h_denom_soft) * 100.0
+        soft_score = w_nn * nn_norm + (1.0 - w_nn) * h_soft
+
+        if alpha > 1e-6:
+            h_minmax = ((hv - h_min) / h_span_raw) * 100.0 if h_span_raw > 1e-5 else 50.0
+            direct_score = wd * nv + (1.0 - wd) * h_minmax
+            blended = alpha * direct_score + (1.0 - alpha) * soft_score
+        else:
+            blended = soft_score
+
+        hard_pen = -200.0 if (h_max - hv) >= 180.0 else 0.0
+        out.append(blended + hard_pen)
+    return out
 
 
 class OracleEvaluator:
@@ -73,11 +138,10 @@ class OracleEvaluator:
         return cls(model=model, device=device)
 
     @torch.inference_mode()
-    def evaluate_states(self, states: list[dict[str, Any]]) -> list[OraclePrediction]:
-        """複数の状態辞書を一括推論し、各状態の予測価値を返す。"""
-        if not states:
+    def evaluate_encoded(self, encoded: list[EncodedState]) -> list[OraclePrediction]:
+        """エンコード済み状態リストを一括推論し、各状態の予測価値を返す。"""
+        if not encoded:
             return []
-        encoded = [self.encoder.encode(s) for s in states]
         batch_np = self.encoder.collate(encoded)
         batch_t = {
             k: torch.from_numpy(v).to(self.device, non_blocking=True)
@@ -94,8 +158,16 @@ class OracleEvaluator:
                 expected_floor=float(floors[i]),
                 battle_hp_ratio=float(battle_hps[i]),
             )
-            for i in range(len(states))
+            for i in range(len(encoded))
         ]
+
+    @torch.inference_mode()
+    def evaluate_states(self, states: list[dict[str, Any]]) -> list[OraclePrediction]:
+        """複数の状態辞書を一括推論し、各状態の予測価値を返す。"""
+        if not states:
+            return []
+        encoded = [self.encoder.encode(s) for s in states]
+        return self.evaluate_encoded(encoded)
 
     def evaluate_state(self, state: dict[str, Any]) -> OraclePrediction:
         """単一状態の価値を予測する。"""
@@ -163,6 +235,17 @@ class BatchedOracleEvaluator:
             max_wait_ms=max_wait_ms,
         )
 
+    def evaluate_encoded(self, encoded: list[EncodedState]) -> list[OraclePrediction]:
+        if not encoded:
+            return []
+        if self._closed:
+            raise RuntimeError("BatchedOracleEvaluator はすでにクローズされています。")
+        done = threading.Event()
+        result_box: list[list[OraclePrediction]] = []
+        self._queue.put((encoded, done, result_box))
+        done.wait()
+        return result_box[0]
+
     def evaluate_states(self, states: list[dict[str, Any]]) -> list[OraclePrediction]:
         if not states:
             return []
@@ -170,11 +253,7 @@ class BatchedOracleEvaluator:
             raise RuntimeError("BatchedOracleEvaluator はすでにクローズされています。")
         # エンコード自体は各ワーカースレッド上で並列実行（NumPy 軽量処理）
         encoded = [self.encoder.encode(s) for s in states]
-        done = threading.Event()
-        result_box: list[list[OraclePrediction]] = []
-        self._queue.put((encoded, done, result_box))
-        done.wait()
-        return result_box[0]
+        return self.evaluate_encoded(encoded)
 
     def evaluate_state(self, state: dict[str, Any]) -> OraclePrediction:
         return self.evaluate_states([state])[0]

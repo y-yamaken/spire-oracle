@@ -64,6 +64,8 @@ class TrainConfig:
     weight_decay: float = 1e-2
     dropout: float = 0.20
     label_smoothing: float = 0.03
+    ranking_weight: float = 0.40
+    advantage_weighting: bool = False
     patience: int = 4
     val_ratio: float = 0.15
     duty_cycle: float = 0.55
@@ -88,17 +90,75 @@ class _TensorDictDataset(Dataset):
         return {k: v[idx] for k, v in self.data.items()}
 
 
+def _compute_conditional_ranking_loss(
+    out: dict[str, torch.Tensor],
+    batch: dict[str, torch.Tensor],
+    max_pairs_n: int = 256,
+) -> tuple[torch.Tensor, int, int]:
+    """同一アセンション・近傍現在フロア・同フェーズのサンプル間で、実測生存・勝利優劣の順位を直接学習する。
+
+    Afterstate 推論時に実際に用いる統合価値 (0.65 * win_prob + 0.35 * floor_progress) に対し、
+    「同じ進行度・難易度において、この先より遠くまで到達・勝利した状態の方を高く評価せよ」という
+    条件付きマージンランキング損失とペア正答数を返す。
+    """
+    g = batch["global_feats"]
+    n = min(int(g.size(0)), max_pairs_n)
+    if n < 4:
+        return out["win_prob"].new_zeros(()), 0, 0
+
+    cur_fl = g[:n, 5]     # 現在フロア / 56.0
+    asc = g[:n, 6]        # アセンション / 20.0
+    in_b = g[:n, 7]       # 戦闘フラグ (0 or 1)
+
+    true_score = batch["target_win"][:n] * 0.65 + batch["target_floor"][:n] * 0.35
+    pred_score = out["win_prob"][:n] * 0.65 + out["floor_progress"][:n] * 0.35
+
+    same_cond = (
+        ((asc.unsqueeze(1) - asc.unsqueeze(0)).abs() < 0.03)
+        & ((cur_fl.unsqueeze(1) - cur_fl.unsqueeze(0)).abs() <= (5.0 / 56.0))
+        & ((in_b.unsqueeze(1) - in_b.unsqueeze(0)).abs() < 0.5)
+    )
+    diff_true = true_score.unsqueeze(1) - true_score.unsqueeze(0)
+    # 明確な優劣（勝利差、または同条件で最終到達階が約 9〜10F 以上開いたペア）のみ抽出
+    valid = same_cond & (diff_true >= 0.055)
+    pair_count = int(valid.sum().item())
+    if pair_count == 0:
+        return out["win_prob"].new_zeros(()), 0, 0
+
+    diff_pred = pred_score.unsqueeze(1) - pred_score.unsqueeze(0)
+    margins = (diff_true * 0.35).clamp(min=0.02, max=0.14)
+    losses = F.relu(margins - diff_pred)[valid]
+    correct = int((diff_pred[valid] > 0.0).sum().item())
+    return losses.mean(), correct, pair_count
+
+
 def _compute_losses(
     out: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
     label_smoothing: float = 0.0,
+    ranking_weight: float = 0.0,
+    advantage_weighting: bool = False,
 ) -> torch.Tensor:
-    target_win = batch["target_win"]
+    raw_win = batch["target_win"]
+    target_win = raw_win
     if label_smoothing > 0.0:
-        target_win = target_win * (1.0 - 2.0 * label_smoothing) + label_smoothing
+        target_win = raw_win * (1.0 - 2.0 * label_smoothing) + label_smoothing
 
-    win_loss = F.binary_cross_entropy_with_logits(out["win_logit"], target_win)
-    floor_loss = F.smooth_l1_loss(out["floor_progress"], batch["target_floor"])
+    if advantage_weighting:
+        # 現在フロアからの生存伸長量と勝利実績に応じて高価値軌跡の勾配比重を高める（平均重み=1.0に正規化）
+        cur_fl = batch["global_feats"][:, 5]
+        survival_gain = (batch["target_floor"] - cur_fl).clamp(min=0.0, max=1.0)
+        weights = 0.70 + 0.80 * raw_win + 0.50 * survival_gain
+        weights = weights / weights.mean().clamp(min=1e-4)
+        win_loss = (
+            F.binary_cross_entropy_with_logits(out["win_logit"], target_win, reduction="none") * weights
+        ).mean()
+        floor_loss = (
+            F.smooth_l1_loss(out["floor_progress"], batch["target_floor"], reduction="none") * weights
+        ).mean()
+    else:
+        win_loss = F.binary_cross_entropy_with_logits(out["win_logit"], target_win)
+        floor_loss = F.smooth_l1_loss(out["floor_progress"], batch["target_floor"])
 
     bmask = batch["battle_mask"]
     b_denom = bmask.sum().clamp(min=1.0)
@@ -106,7 +166,11 @@ def _compute_losses(
         F.smooth_l1_loss(out["battle_hp_ratio"], batch["target_battle_hp"], reduction="none") * bmask
     ).sum() / b_denom
 
-    return win_loss + 2.5 * floor_loss + 1.5 * battle_loss
+    total = win_loss + 2.5 * floor_loss + 1.5 * battle_loss
+    if ranking_weight > 0.0:
+        rank_loss, _, _ = _compute_conditional_ranking_loss(out, batch)
+        total = total + ranking_weight * rank_loss
+    return total
 
 
 @torch.inference_mode()
@@ -133,7 +197,7 @@ def _eval_loader(
         bsz = batch["target_win"].size(0)
         loss_sum += float(loss.item()) * bsz
         total_n += bsz
-        win_correct += int(((out["win_prob"] >= 0.5).float() == batch["target_win"]).sum().item())
+        win_correct += int(((out["win_prob"] >= 0.5) == (batch["target_win"] >= 0.5)).sum().item())
         floor_err += float((out["floor_progress"] - batch["target_floor"]).abs().sum().item()) * 56.0
         bmask = batch["battle_mask"]
         battle_err += float(((out["battle_hp_ratio"] - batch["target_battle_hp"]).abs() * bmask).sum().item())
@@ -163,27 +227,38 @@ def _eval_gpu_tensors(
     battle_n = 0.0
 
     in_keys = _active_input_keys(tensors)
+    rank_correct = 0
+    rank_pairs = 0
+    # ラン単位で連続並んだ検証テンソルでもラン横断の同条件ペア順位正答率を正確に計測できるよう固定順置換を作る
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(12345)
+    val_perm = torch.randperm(n_total, generator=gen).to(tensors["target_win"].device)
     for start in range(0, n_total, batch_size):
         end = min(n_total, start + batch_size)
-        batch = {k: v[start:end] for k, v in tensors.items()}
+        idx_sl = val_perm[start:end]
+        batch = {k: v.index_select(0, idx_sl) for k, v in tensors.items()}
         inputs = {k: batch[k] for k in in_keys}
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
             out = model(**inputs)
             loss = _compute_losses(out, batch, label_smoothing=0.0)
+            _, r_corr, r_cnt = _compute_conditional_ranking_loss(out, batch)
 
         bsz = end - start
         loss_sum += float(loss.item()) * bsz
-        win_correct += int(((out["win_prob"] >= 0.5).float() == batch["target_win"]).sum().item())
+        win_correct += int(((out["win_prob"] >= 0.5) == (batch["target_win"] >= 0.5)).sum().item())
         floor_err += float((out["floor_progress"] - batch["target_floor"]).abs().sum().item()) * 56.0
         bmask = batch["battle_mask"]
         battle_err += float(((out["battle_hp_ratio"] - batch["target_battle_hp"]).abs() * bmask).sum().item())
         battle_n += float(bmask.sum().item())
+        rank_correct += r_corr
+        rank_pairs += r_cnt
 
     return {
         "val_loss": loss_sum / max(1, n_total),
         "val_win_acc": win_correct / max(1, n_total),
         "val_floor_mae": floor_err / max(1, n_total),
         "val_battle_hp_mae": battle_err / max(1.0, battle_n),
+        "val_rank_acc": (rank_correct / rank_pairs) if rank_pairs > 0 else 0.0,
     }
 
 
@@ -266,7 +341,13 @@ def train_from_buffer(
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
                 out = model(**inputs)
-                loss = _compute_losses(out, batch, label_smoothing=cfg.label_smoothing)
+                loss = _compute_losses(
+                    out,
+                    batch,
+                    label_smoothing=cfg.label_smoothing,
+                    ranking_weight=cfg.ranking_weight,
+                    advantage_weighting=cfg.advantage_weighting,
+                )
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.5)
@@ -297,9 +378,10 @@ def train_from_buffer(
             stale_epochs += 1
 
         if verbose:
+            rank_str = f" | rank={val_metrics.get('val_rank_acc', 0.0)*100:4.1f}%" if "val_rank_acc" in val_metrics else ""
             print(
                 f"    [Train] Ep {epoch:02d}/{cfg.epochs:02d} | train={train_loss:.4f} | "
-                f"val={val_metrics['val_loss']:.4f} | acc={val_metrics['val_win_acc']*100:5.1f}% | "
+                f"val={val_metrics['val_loss']:.4f} | acc={val_metrics['val_win_acc']*100:5.1f}%{rank_str} | "
                 f"floorMAE={val_metrics['val_floor_mae']:4.1f}F | "
                 f"hpMAE={val_metrics['val_battle_hp_mae']*100:4.1f}% | [{guard.status_str()}]{mark}"
             )

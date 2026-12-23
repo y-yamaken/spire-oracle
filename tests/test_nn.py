@@ -128,3 +128,67 @@ def test_v3_features_map_afterstate_and_v2_backward_compat(tmp_path: Path) -> No
     assert sp_stats["runs"] == 2
     assert len(sp_samples) == len(sp_bhp) == len(sp_bmask)
     assert sum(sp_bmask) > 0
+
+
+def test_soft_span_blend_ranking_loss_and_rollout_td(tmp_path: Path) -> None:
+    """ソフトスパン正規化ブレンド・条件付きランキング損失・2フロア先読みロールアウト・TD(λ)が一貫動作すること。"""
+    from spire_ai.nn.inference import blend_macro_scores
+    from spire_ai.rl.replay_buffer import ReplayBuffer
+    from spire_ai.rl.self_play import SelfPlayConfig, run_self_play_batch
+    from spire_ai.rl.trainer import TrainConfig, train_from_buffer
+
+    # 1. ヒューリスティックが僅差 (0.2点差) でも NN が明確差 (4.0点差) を出していれば NN の最善手が勝つこと
+    blended = blend_macro_scores(
+        nn_values=[24.0, 20.0],
+        heur_values=[50.0, 50.2],
+        w_nn=0.65,
+        nn_tau=3.5,
+        heur_tau=25.0,
+    )
+    assert blended[0] > blended[1]
+
+    # 2. 2フロア先読みロールアウト + TD(λ) 付き自己対戦からバッファ保存・ランキング損失付き学習が通ること
+    net = SpireOracleNet(OracleModelConfig(d_model=32, nhead=4, num_layers=1, dim_feedforward=64, arch_version=3))
+    ev = OracleEvaluator(net, device="cpu")
+    samples, win, fl, bhp, bmask, rids, stats = run_self_play_batch(
+        SelfPlayConfig(
+            num_runs=3,
+            workers=2,
+            ascension_schedule=(0, 20, 20),
+            rollout_floors=2,
+            max_rollouts_per_run=2,
+            td_lambda=0.80,
+            det=1,
+            elite_det=1,
+            boss_det=1,
+            intra_beam=6,
+            inter_beam=2,
+        ),
+        evaluator=ev,
+        verbose=False,
+    )
+    assert stats["runs"] == 3
+    assert len(samples) == len(win) == len(fl)
+    assert all(0.0 <= w <= 1.0 for w in win)
+    assert all(0.0 <= f <= 1.0 for f in fl)
+
+    buf = ReplayBuffer(tmp_path / "buf", max_generations=4, max_samples=50_000)
+    buf.add_generation(1, samples, win, fl, bhp, bmask, rids)
+    merged, _ = buf.load_merged()
+
+    out_ckpt = tmp_path / "trained.pt"
+    metrics = train_from_buffer(
+        arrays=merged,
+        out_checkpoint=out_ckpt,
+        cfg=TrainConfig(
+            epochs=2,
+            batch_size=32,
+            ranking_weight=1.2,
+            advantage_weighting=True,
+            use_gpu_guard=False,
+            device="cpu",
+        ),
+        verbose=False,
+    )
+    assert out_ckpt.exists()
+    assert "val_rank_acc" in metrics

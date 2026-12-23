@@ -18,7 +18,7 @@ from spire_ai.afterstate import build_sim_macro_afterstate
 from spire_ai.env import SpireEnvironment
 from spire_ai.macro import MacroStrategy
 from spire_ai.nn.encoder import EncodedState, StateEncoder
-from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
+from spire_ai.nn.inference import OracleEvaluator, OraclePrediction, blend_macro_scores
 
 
 @dataclass(frozen=True)
@@ -30,13 +30,20 @@ class SelfPlayConfig:
     workers: int = 12
     ascension_schedule: tuple[int, ...] = (0, 0, 5, 10, 15, 20)
     heart_on_a20: bool = True
-    nn_macro_weight: float = 0.72
-    nn_map_weight: float = 0.20     # マップ選択での NN Afterstate 重み
+    nn_macro_weight: float = 0.55
+    nn_map_weight: float = 0.22     # マップ選択での NN Afterstate 重み
     nn_battle_bonus: float = 0.0    # 戦闘 Top-K 接戦時の NN 再ランキング係数（0.0 で高速 C++ 先読み専任）
     nn_battle_top_k: int = 4        # 戦闘 NN 再評価の最大候補数
+    nn_blend_tau: float = 3.5       # NN Afterstate 差分のソフトスパン正規化基準幅
+    heur_blend_tau: float = 25.0    # ヒューリスティック差分のソフトスパン正規化基準幅
     macro_temperature: float = 8.0  # マクロ・マップの Top-K ボルツマン探索温度（0 で貪欲）
     macro_top_k: int = 3            # マクロ探索対象とする上位候補数
     battle_temperature: float = 0.0  # 戦闘接戦候補の探索温度（0 で C++ 最善手を厳密実行）
+    rollout_floors: int = 2         # 接戦マクロ・マップ分岐での先読みロールアウト階層数（0 で無効）
+    rollout_top_k: int = 2          # ロールアウト比較する上位候補数
+    max_rollouts_per_run: int = 10  # 1 ランあたりの最大ロールアウト発動回数
+    rollout_margin: float = 22.0    # 1位・2位がこのスコア差以内の接戦分岐のみロールアウト発動
+    td_lambda: float = 1.0          # フロア境界 TD(λ) 係数（1.0 で不偏モンテカルロ実測リターン）
     det: int = 3                     # 収集時の戦闘決定化ワールド数
     elite_det: int = 4
     boss_det: int = 5
@@ -81,6 +88,8 @@ def _score_macro_with_oracle(
     evaluator: OracleEvaluator | None,
     nn_weight: float,
     nn_map_weight: float = 0.0,
+    nn_blend_tau: float = 3.5,
+    heur_blend_tau: float = 25.0,
 ) -> list[tuple[float, int]]:
     """非戦闘画面の合法手を (スコア, action_index) の降順リストで返す。"""
     actions = env.get_legal_actions()
@@ -88,9 +97,15 @@ def _score_macro_with_oracle(
         return [(0.0, actions[0].index)]
 
     heur = macro.decide(state, actions)
-    # 報酬の自明回収（ゴールド・レリック・必須鍵・ポーション空き）は即決
-    if state.get("screen_state") == "REWARDS" and heur.candidates[0].score >= 240.0:
-        return [(heur.candidates[0].score, heur.candidates[0].action_index)]
+    screen = state.get("screen_state", "")
+    top_h = heur.candidates[0]
+    # 報酬・最終焚き火赤鍵・カード選択確定の必須ルール制約は即決保護
+    if (
+        (screen == "REWARDS" and top_h.score >= 240.0)
+        or (screen == "REST_ROOM" and top_h.score >= 400.0)
+        or (screen == "CARD_SELECT" and top_h.score >= 290.0)
+    ):
+        return [(top_h.score, top_h.action_index)]
 
     is_map = (state.get("screen_state") == "MAP_SCREEN")
     eff_weight = nn_map_weight if is_map else nn_weight
@@ -108,25 +123,171 @@ def _score_macro_with_oracle(
         return [(c.score, c.action_index) for c in heur.candidates]
 
     heur_map = {c.action_index: c.score for c in heur.candidates}
-    h_vals = list(heur_map.values())
-    h_min, h_max = min(h_vals), max(h_vals)
-    h_span = max(1e-6, h_max - h_min)
-
     ordered_indices = list(after_map.keys())
     states_to_eval: list[dict[str, Any]] = [state] + [after_map[idx] for idx in ordered_indices]
     preds = evaluator.evaluate_states(states_to_eval)
     base_pred = preds[0]
     pred_by_action = {idx: p for idx, p in zip(ordered_indices, preds[1:])}
 
-    scored: list[tuple[float, int]] = []
-    for a in actions:
-        p = pred_by_action.get(a.index, base_pred)
-        h_norm = ((heur_map[a.index] - h_min) / h_span) * 100.0 if h_span > 1e-5 else 50.0
-        total = eff_weight * p.combined_value + (1.0 - eff_weight) * h_norm
-        scored.append((total, a.index))
+    nn_vals = [pred_by_action.get(a.index, base_pred).combined_value for a in actions]
+    h_vals = [heur_map[a.index] for a in actions]
+    totals = blend_macro_scores(
+        nn_values=nn_vals,
+        heur_values=h_vals,
+        w_nn=eff_weight,
+        nn_tau=nn_blend_tau,
+        heur_tau=heur_blend_tau,
+        base_win_prob=base_pred.win_prob,
+        w_direct=(eff_weight if is_map else max(eff_weight, 0.80)),
+    )
 
+    scored = [(tot, a.index) for tot, a in zip(totals, actions)]
     scored.sort(key=lambda x: x[0], reverse=True)
     return scored
+
+
+def _rerank_with_short_rollout(
+    env: SpireEnvironment,
+    scored: list[tuple[float, int]],
+    macro: MacroStrategy,
+    evaluator: OracleEvaluator,
+    cfg: SelfPlayConfig,
+    base_seed: int,
+) -> list[tuple[float, int]]:
+    """接戦のマクロ・マップ分岐において、上位候補を数フロア先まで高速C++ロールアウトして方策改善する。"""
+    k = min(cfg.rollout_top_k, len(scored))
+    if k < 2 or (scored[0][0] - scored[1][0]) > cfg.rollout_margin:
+        return scored
+
+    start_fl = env.floor_num
+    target_fl = start_fl + cfg.rollout_floors
+    start_hp_ratio = env.cur_hp / max(1, env.max_hp)
+
+    top_cands = scored[:k]
+    sims: list[SpireEnvironment] = []
+    need_eval_indices: list[int] = []
+    eval_states: list[dict[str, Any]] = []
+    rollout_vals = [0.0] * k
+
+    for idx_c, (_, action_idx) in enumerate(top_cands):
+        sim = env.clone()
+        sim.step(action_idx)
+        r_steps = 0
+        while not sim.is_done and r_steps < 140:
+            if not sim.is_in_battle and sim.floor_num >= target_fl:
+                break
+            if sim.num_legal_actions() <= 0:
+                break
+            if sim.is_in_battle:
+                # 共通乱数 (Common Random Numbers) で候補間の確率分散を揃えて高速先読み
+                r_out = sim.search_battle(
+                    determinizations=1,
+                    lookahead_turns=1,
+                    intra_turn_beam=8,
+                    inter_turn_beam=2,
+                    max_actions_per_turn=10,
+                    rng_seed=(base_seed + sim.floor_num * 131071 + r_steps * 8191) & 0xFFFFFFFFFFFFFFFF,
+                )
+                next_act = r_out.best_action_index
+            else:
+                s_acts = sim.get_legal_actions()
+                if len(s_acts) == 1:
+                    next_act = s_acts[0].index
+                else:
+                    next_act = macro.decide(sim.get_state(), s_acts).chosen_index
+            sim.step(next_act)
+            r_steps += 1
+
+        sims.append(sim)
+        if sim.is_done:
+            if sim.outcome == "VICTORY":
+                rollout_vals[idx_c] = 100.0
+            else:
+                rollout_vals[idx_c] = (sim.floor_num / 56.0) * 18.0
+        else:
+            need_eval_indices.append(idx_c)
+            eval_states.append(sim.get_state())
+
+    if eval_states:
+        preds = evaluator.evaluate_states(eval_states)
+        for idx_c, p in zip(need_eval_indices, preds):
+            sim = sims[idx_c]
+            end_hp_ratio = sim.cur_hp / max(1, sim.max_hp)
+            hp_delta_bonus = (end_hp_ratio - start_hp_ratio) * 12.0
+            rollout_vals[idx_c] = p.combined_value + hp_delta_bonus
+
+    r_min, r_max = min(rollout_vals), max(rollout_vals)
+    r_denom = max(r_max - r_min, max(1e-5, cfg.nn_blend_tau))
+
+    reranked_top: list[tuple[float, int]] = []
+    for (orig_sc, act_idx), rv in zip(top_cands, rollout_vals):
+        r_norm = ((rv - r_min) / r_denom) * 100.0
+        combined = 0.45 * orig_sc + 0.55 * r_norm
+        reranked_top.append((combined, act_idx))
+
+    reranked_top.sort(key=lambda x: x[0], reverse=True)
+    # 下位候補が逆転しないようスコア順序を整合させて連結
+    min_top_sc = min(sc for sc, _ in reranked_top)
+    rest = [(min(sc, min_top_sc - 1.0 - idx_r * 0.1), a_idx) for idx_r, (sc, a_idx) in enumerate(scored[k:])]
+    return reranked_top + rest
+
+
+def _compute_td_lambda_targets(
+    samples: list[EncodedState],
+    won: float,
+    floor_norm: float,
+    evaluator: OracleEvaluator | None,
+    td_lambda: float,
+) -> tuple[list[float], list[float]]:
+    """フロア遷移境界に沿った後方 TD(λ) ブートストラップ価値ターゲットを算出する。
+
+    勝利ラン (won == 1.0) は貴重な成功アンカーとして減衰なしの 1.0 を保持し、
+    途中敗北ランに対してのみ、序盤・中盤で良い構築状態を作れていた区間の価値を次フロア予測値で救済する。
+    """
+    n = len(samples)
+    if n == 0:
+        return [], []
+    if won >= 0.5 or evaluator is None or td_lambda >= 0.999:
+        return [won] * n, [floor_norm] * n
+
+    sample_floors = [int(round(float(s.global_feats[5]) * 56.0)) for s in samples]
+    # 昇順のフロア区間ごとに代表サンプル（そのフロアでの最終観測状態）を1つ抽出
+    floor_keys: list[int] = []
+    rep_indices: list[int] = []
+    last_idx_by_floor: dict[int, int] = {}
+    for idx, fl in enumerate(sample_floors):
+        if fl not in last_idx_by_floor:
+            floor_keys.append(fl)
+        last_idx_by_floor[fl] = idx
+    floor_keys = sorted(last_idx_by_floor.keys())
+    if len(floor_keys) <= 2:
+        return [won] * n, [floor_norm] * n
+
+    rep_indices = [last_idx_by_floor[fl] for fl in floor_keys]
+    preds = evaluator.evaluate_encoded([samples[i] for i in rep_indices])
+
+    k_len = len(floor_keys)
+    g_win = [0.0] * k_len
+    g_fl = [floor_norm] * k_len
+    # 最終到達フロア (k_len - 1) は実際に敗北した地点なので終端実測値を固定
+    g_win[k_len - 1] = 0.0
+    g_fl[k_len - 1] = floor_norm
+
+    lam = max(0.0, min(1.0, td_lambda))
+    for k in range(k_len - 2, -1, -1):
+        p_next = preds[k + 1]
+        v_win_next = max(0.0, min(0.45, p_next.win_prob))
+        v_fl_next = max(0.0, min(1.0, p_next.expected_floor / 56.0))
+        # ReplayBuffer の勝利判定 (target_win >= 0.5) を絶対に汚染しないよう 0.45 で上限キャップ
+        g_win[k] = min(0.45, (1.0 - lam) * v_win_next + lam * g_win[k + 1])
+        cur_fl_norm = min(1.0, max(0.0, floor_keys[k] / 56.0))
+        g_fl[k] = min(1.0, max(cur_fl_norm, (1.0 - lam) * v_fl_next + lam * g_fl[k + 1]))
+
+    win_by_fl = {fl: gw for fl, gw in zip(floor_keys, g_win)}
+    fl_by_fl = {fl: gf for fl, gf in zip(floor_keys, g_fl)}
+    out_win = [float(win_by_fl[fl]) for fl in sample_floors]
+    out_fl = [float(fl_by_fl[fl]) for fl in sample_floors]
+    return out_win, out_fl
 
 
 def _play_one_self_play_run(
@@ -151,6 +312,8 @@ def _play_one_self_play_run(
     was_in_battle = False
     last_battle_turn = -1
     turn_afterstate_samples = 0
+    rollouts_used = 0
+    last_rollout_key: tuple[int, str] | None = None
     step_counter = 0
 
     while not env.is_done and step_counter < 6000:
@@ -231,15 +394,45 @@ def _play_one_self_play_run(
                 evaluator=evaluator,
                 nn_weight=cfg.nn_macro_weight,
                 nn_map_weight=cfg.nn_map_weight,
+                nn_blend_tau=cfg.nn_blend_tau,
+                heur_blend_tau=cfg.heur_blend_tau,
             )
+            screen_name = state.get("screen_state", "")
+            roll_key = (env.floor_num, screen_name)
+            if (
+                evaluator is not None
+                and cfg.rollout_floors > 0
+                and rollouts_used < cfg.max_rollouts_per_run
+                and len(scored) >= 2
+                and roll_key != last_rollout_key
+                and screen_name in (
+                    "BOSS_RELIC_REWARDS",
+                    "REWARDS",
+                    "REST_ROOM",
+                    "SHOP_ROOM",
+                    "CARD_SELECT",
+                    "EVENT_SCREEN",
+                    "MAP_SCREEN",
+                )
+            ):
+                if (scored[0][0] - scored[1][0]) <= cfg.rollout_margin:
+                    scored = _rerank_with_short_rollout(
+                        env=env,
+                        scored=scored,
+                        macro=macro,
+                        evaluator=evaluator,
+                        cfg=cfg,
+                        base_seed=(seed * 999983 + step_counter * 65537) & 0xFFFFFFFFFFFFFFFF,
+                    )
+                    rollouts_used += 1
+                    last_rollout_key = roll_key
+
             action_idx = _sample_softmax_topk(
                 scored,
                 temperature=cfg.macro_temperature,
                 top_k=cfg.macro_top_k,
                 rng=rng,
             )
-
-            screen_name = state.get("screen_state", "")
             if screen_name in (
                 "MAP_SCREEN",
                 "REWARDS",
@@ -300,6 +493,13 @@ def _play_one_self_play_run(
     won = 1.0 if env.outcome == "VICTORY" else 0.0
     floor_norm = 1.0 if env.outcome == "VICTORY" else min(1.0, env.floor_num / 56.0)
     n = len(samples)
+    target_win_list, target_floor_list = _compute_td_lambda_targets(
+        samples=samples,
+        won=won,
+        floor_norm=floor_norm,
+        evaluator=evaluator,
+        td_lambda=cfg.td_lambda,
+    )
 
     meta = {
         "run_id": run_id,
@@ -309,11 +509,12 @@ def _play_one_self_play_run(
         "act": env.act,
         "floor": env.floor_num,
         "samples": n,
+        "rollouts_used": rollouts_used,
     }
     return (
         samples,
-        [won] * n,
-        [floor_norm] * n,
+        target_win_list,
+        target_floor_list,
         target_battle_hp,
         battle_mask,
         [run_id] * n,

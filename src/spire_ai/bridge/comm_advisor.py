@@ -595,7 +595,11 @@ class CommAdvisor:
                 dw, df = nn_deltas[a.index]
                 delta_w = round(dw, 2)
                 scale = self.nn_map_scale if raw_screen == "MAP" else 1.0
-                score += (dw * 4.0 + df * 3.0) * scale
+                # 高難度序盤 (p0≈0.03) のシグモイド飽和による確率差減衰をベルヌーイ分散 α=4*p0*(1-p0) で緩やかに補正 (最大4倍上限)
+                p0 = float(base_pred.win_prob) if base_pred is not None else 0.5
+                alpha = max(0.25, min(1.0, 4.0 * p0 * (1.0 - p0)))
+                win_gain = 4.0 / alpha
+                score += (dw * win_gain + df * 3.0) * scale
                 reason = f"NN勝率 {dw:+.2f}% / 到達 {df:+.2f}F | {reason}"
 
             # 戦闘中 GRID (Headbutt / Exhume / Liquid Memories 等) で直前 C++ 先読みの計画カードを最優先反映

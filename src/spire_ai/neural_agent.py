@@ -13,17 +13,23 @@ from typing import Any
 from spire_ai.afterstate import build_sim_macro_afterstate
 from spire_ai.agent import AgentConfig, DecisionRecord, HybridSpireAgent, RunSummary
 from spire_ai.env import CombatSearchOutput, SpireEnvironment
-from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
+from spire_ai.nn.inference import OracleEvaluator, OraclePrediction, blend_macro_scores
 
 
 @dataclass(frozen=True)
 class OracleHybridConfig(AgentConfig):
     """NN ハイブリッドエージェントの追加設定（マクロ・マップ NN Afterstate 統合）。"""
 
-    nn_macro_weight: float = 0.80   # マクロ判断（カード・ショップ・焚き火・イベント等）における NN Afterstate 価値の重み (0.0..1.0)
-    nn_map_weight: float = 0.25     # マップルート選択における NN Afterstate 価値の重み (0.0..1.0)
+    nn_macro_weight: float = 0.58   # ソフトスパン正規化時のマクロ判断 NN Afterstate 重み (0.0..1.0)
+    nn_direct_macro_weight: float = 0.80  # 非飽和領域 (α=4p(1-p)≈1) での直接価値ブレンド重み
+    nn_map_weight: float = 0.22     # マップルート選択における NN Afterstate 重み (0.0..1.0)
     nn_battle_bonus: float = 0.0    # 戦闘接戦 Top-K 候補の NN Afterstate 盤面評価ブレンド係数
     nn_battle_top_k: int = 4        # 戦闘で NN 再評価を行う上位候補数
+    nn_blend_tau: float = 3.5       # NN Afterstate 差分のソフトスパン正規化基準幅
+    heur_blend_tau: float = 25.0    # ヒューリスティック差分のソフトスパン正規化基準幅
+    variance_adaptive_blend: bool = True  # ベルヌーイ分散 α=4p(1-p) によるシグモイド飽和自動補正ブレンド
+    use_logit_value: bool = False   # 対数オッズ価値スケーリング（オプション）
+    legacy_minmax_blend: bool = False  # 旧式の非対称 Min-Max ブレンド互換フラグ（アブレーション検証用）
 
 
 class OracleHybridAgent(HybridSpireAgent):
@@ -214,38 +220,41 @@ class OracleHybridAgent(HybridSpireAgent):
         heur_decision = self.macro.decide(state, actions)
         heur_map = {c.action_index: c for c in heur_decision.candidates}
 
-        # 自明な回収アクション（ゴールド・レリック・必須鍵・ポーション空き回収）がある報酬画面は即決
+        # 自明な必須アクション（ゴールド・レリック・必須3鍵回収・CARD_SELECT確定）はゲームルール制約として即決保護
         screen = state.get("screen_state", "")
-        if screen == "REWARDS":
-            top_h = heur_decision.candidates[0]
-            if top_h.score >= 240.0:
-                chosen_idx = top_h.action_index
-                if not self.oracle_config.record_trace:
-                    return chosen_idx, None
-                rec = DecisionRecord(
-                    step=env.steps,
-                    act=env.act,
-                    floor_num=env.floor_num,
-                    cur_hp=env.cur_hp,
-                    max_hp=env.max_hp,
-                    gold=env.gold,
-                    phase=screen,
-                    turn=0,
-                    chosen_index=chosen_idx,
-                    chosen_label=top_h.label,
-                    reason=top_h.reason,
-                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    candidates=[
-                        {
-                            "action_index": c.action_index,
-                            "label": c.label,
-                            "score": round(c.score, 2),
-                            "reason": c.reason,
-                        }
-                        for c in heur_decision.candidates[: self.oracle_config.trace_top_k]
-                    ],
-                )
-                return chosen_idx, rec
+        top_h = heur_decision.candidates[0]
+        if (
+            (screen == "REWARDS" and top_h.score >= 240.0)
+            or (screen == "REST_ROOM" and top_h.score >= 400.0)
+            or (screen == "CARD_SELECT" and top_h.score >= 290.0)
+        ):
+            chosen_idx = top_h.action_index
+            if not self.oracle_config.record_trace:
+                return chosen_idx, None
+            rec = DecisionRecord(
+                step=env.steps,
+                act=env.act,
+                floor_num=env.floor_num,
+                cur_hp=env.cur_hp,
+                max_hp=env.max_hp,
+                gold=env.gold,
+                phase=screen,
+                turn=0,
+                chosen_index=chosen_idx,
+                chosen_label=top_h.label,
+                reason=top_h.reason,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                candidates=[
+                    {
+                        "action_index": c.action_index,
+                        "label": c.label,
+                        "score": round(c.score, 2),
+                        "reason": c.reason,
+                    }
+                    for c in heur_decision.candidates[: self.oracle_config.trace_top_k]
+                ],
+            )
+            return chosen_idx, rec
 
         # ヒューリスティックのみモード、または NN 非対象画面の早期リターン準備
         is_map_screen = (screen == "MAP_SCREEN")
@@ -296,25 +305,43 @@ class OracleHybridAgent(HybridSpireAgent):
         base_pred = preds[0]
         pred_by_action = {idx: p for idx, p in zip(ordered_indices, preds[1:])}
 
-        # ヒューリスティックを 0..100 に正規化して NN の combined_value (0..100) とブレンド
+        # 対数オッズ価値スケーリング（または従来値）で NN Afterstate 価値とヒューリスティックをブレンド
         h_scores = [heur_map[a.index].score for a in actions]
-        h_min, h_max = min(h_scores), max(h_scores)
-        h_span = max(1e-6, h_max - h_min)
+        nn_vals = [
+            (
+                pred_by_action.get(a.index, base_pred).logit_combined_value
+                if self.oracle_config.use_logit_value
+                else pred_by_action.get(a.index, base_pred).combined_value
+            )
+            for a in actions
+        ]
+        if self.oracle_config.legacy_minmax_blend:
+            h_min, h_max = min(h_scores), max(h_scores)
+            h_span = max(self.oracle_config.heur_blend_tau, h_max - h_min)
+            totals = []
+            for nv, hs in zip(nn_vals, h_scores):
+                # Act 3 必須炎エリート経路や選択済みトグル禁止など 180点以上のハード制約差は減衰させず維持
+                hard_pen = -200.0 if (h_max - hs) >= 180.0 else 0.0
+                h_norm = (((hs - h_min) / h_span) * 100.0 if (h_max - h_min) > 1e-5 else 50.0)
+                totals.append(w_nn * nv + (1.0 - w_nn) * h_norm + hard_pen)
+        else:
+            w_dir = w_nn if is_map_screen else self.oracle_config.nn_direct_macro_weight
+            totals = blend_macro_scores(
+                nn_values=nn_vals,
+                heur_values=h_scores,
+                w_nn=w_nn,
+                nn_tau=self.oracle_config.nn_blend_tau,
+                heur_tau=self.oracle_config.heur_blend_tau,
+                base_win_prob=(base_pred.win_prob if self.oracle_config.variance_adaptive_blend else None),
+                w_direct=w_dir,
+            )
 
         blended: list[tuple[float, int, str, str]] = []
-
-        for a in actions:
+        for a, total in zip(actions, totals):
             pred = pred_by_action.get(a.index, base_pred)
             hc = heur_map[a.index]
-            h_norm = ((hc.score - h_min) / h_span) * 100.0 if h_span > 1e-5 else 50.0
-
-            nn_val = pred.combined_value
-            # 絶対差だけでなく現在状態からの改善幅 ΔV を強調
             delta_win = (pred.win_prob - base_pred.win_prob) * 100.0
             delta_fl = pred.expected_floor - base_pred.expected_floor
-
-            # 候補間比較用に NN 価値をスケーリング（0..100 空間）
-            total = w_nn * nn_val + (1.0 - w_nn) * h_norm
             reason = (
                 f"NN勝率 {pred.win_prob*100:.1f}% ({delta_win:+.1f}%) / "
                 f"予測到達 {pred.expected_floor:.1f}F ({delta_fl:+.1f}F) | {hc.reason}"

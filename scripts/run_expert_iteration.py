@@ -155,6 +155,12 @@ def main() -> None:
     parser.add_argument("--nn-battle-bonus", type=float, default=0.0, help="戦闘接戦時の NN 再ランキング係数")
     parser.add_argument("--temperature", type=float, default=8.0, help="自己対戦マクロ・マップの Top-K 探索温度")
     parser.add_argument("--battle-temperature", type=float, default=0.0, help="自己対戦戦闘の接戦候補探索温度")
+    parser.add_argument("--rollout-floors", type=int, default=2, help="接戦マクロ分岐の先読みロールアウト階層数（0で無効）")
+    parser.add_argument("--max-rollouts", type=int, default=10, help="1ランあたりの最大ロールアウト回数")
+    parser.add_argument("--td-lambda", type=float, default=1.0, help="フロア境界 TD(λ) 係数（1.0で不偏終端MC）")
+    parser.add_argument("--ranking-weight", type=float, default=0.40, help="同条件ペアワイズ順位損失の重み")
+    parser.add_argument("--max-buffer-samples", type=int, default=220_000, help="直近On-Policyシャードの最大サンプル数")
+    parser.add_argument("--max-elite-samples", type=int, default=35_000, help="永続保持するエリートプールの最大サンプル数（生存者バイアス防止）")
     parser.add_argument("--det", type=int, default=3, help="自己対戦・評価の戦闘決定化ワールド数")
     parser.add_argument("--epochs", type=int, default=16, help="1 世代あたりの最大エポック数")
     parser.add_argument("--batch-size", type=int, default=512, help="学習ミニバッチサイズ")
@@ -176,7 +182,12 @@ def main() -> None:
 
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    buffer = ReplayBuffer(work_dir / "buffer", max_generations=12, max_samples=500_000)
+    buffer = ReplayBuffer(
+        work_dir / "buffer",
+        max_generations=8,
+        max_samples=args.max_buffer_samples,
+        max_elite_samples=args.max_elite_samples,
+    )
     history_path = work_dir / "history.json"
     dashboard_path = work_dir / "dashboard.html"
     best_ckpt = Path(args.best_ckpt)
@@ -285,6 +296,9 @@ def main() -> None:
             nn_battle_bonus=args.nn_battle_bonus if evaluator is not None else 0.0,
             macro_temperature=args.temperature,
             battle_temperature=args.battle_temperature,
+            rollout_floors=args.rollout_floors if evaluator is not None else 0,
+            max_rollouts_per_run=args.max_rollouts,
+            td_lambda=args.td_lambda,
             det=args.det,
             elite_det=max(args.det, 4),
             boss_det=max(args.det, 5),
@@ -320,6 +334,7 @@ def main() -> None:
             epochs=args.epochs,
             batch_size=args.batch_size,
             lr=effective_lr,
+            ranking_weight=args.ranking_weight,
             duty_cycle=args.duty_cycle,
             use_gpu_guard=(not args.no_gpu_guard),
             seed=42 + it * 101,
