@@ -159,12 +159,17 @@ def main() -> None:
     parser.add_argument("--max-rollouts", type=int, default=10, help="1ランあたりの最大ロールアウト回数")
     parser.add_argument("--td-lambda", type=float, default=1.0, help="フロア境界 TD(λ) 係数（1.0で不偏終端MC）")
     parser.add_argument("--ranking-weight", type=float, default=0.40, help="同条件ペアワイズ順位損失の重み")
-    parser.add_argument("--max-buffer-samples", type=int, default=220_000, help="直近On-Policyシャードの最大サンプル数")
-    parser.add_argument("--max-elite-samples", type=int, default=35_000, help="永続保持するエリートプールの最大サンプル数（生存者バイアス防止）")
+    parser.add_argument("--max-buffer-samples", type=int, default=160_000, help="直近On-Policyシャードの最大サンプル数")
+    parser.add_argument("--max-elite-samples", type=int, default=120_000, help="永続保持するエリートプールの最大サンプル数")
+    parser.add_argument("--min-win-ratio", type=float, default=0.36, help="エリート勝利補完で維持する目標最小サンプル勝率（0で従来互換）")
+    parser.add_argument("--init-elite-only", action="store_true", help="--init-npz を通常シャードに入れずエリートプールのみへ登録する（生存者バイアス防止）")
     parser.add_argument("--det", type=int, default=3, help="自己対戦・評価の戦闘決定化ワールド数")
-    parser.add_argument("--epochs", type=int, default=16, help="1 世代あたりの最大エポック数")
+    parser.add_argument("--epochs", type=int, default=20, help="1 世代あたりの最大エポック数")
     parser.add_argument("--batch-size", type=int, default=512, help="学習ミニバッチサイズ")
     parser.add_argument("--lr", type=float, default=5e-4, help="学習率（Warm Start時は自動で 0.4x に減衰）")
+    parser.add_argument("--large-model", action="store_true", help="大容量 SpireOracleNet-Large (192d x 4L x 6H, ~1.6M params) を使用する")
+    parser.add_argument("--samples-per-run", type=int, default=28, help="1エポックあたりの各ラン最大抽出サンプル数（ラン丸暗記防止）")
+    parser.add_argument("--token-mask-prob", type=float, default=0.10, help="訓練時のカード・レリックトークンマスク率")
     parser.add_argument("--eval-device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="自己対戦・アリーナ推論デバイス")
     parser.add_argument("--duty-cycle", type=float, default=0.55, help="GPU 負荷制御デューティ比")
     parser.add_argument("--no-gpu-guard", action="store_true", help="クラウド GPU 用に負荷制限を無効化")
@@ -187,6 +192,7 @@ def main() -> None:
         max_generations=8,
         max_samples=args.max_buffer_samples,
         max_elite_samples=args.max_elite_samples,
+        min_win_ratio=args.min_win_ratio,
     )
     history_path = work_dir / "history.json"
     dashboard_path = work_dir / "dashboard.html"
@@ -196,6 +202,11 @@ def main() -> None:
     history: list[dict[str, Any]] = []
     start_iter = 1
     best_arena_score = -1.0
+    teacher_arena_score = -1.0
+    init_spec_str = str(args.init_ckpt).strip()
+    has_init_spec = bool(init_spec_str) and (
+        ";" in init_spec_str or "," in init_spec_str or Path(init_spec_str).exists()
+    )
 
     # 固定検証シード（自己対戦シード帯 10000+ とは完全分離）
     a0_val_seeds = [500 + i for i in range(args.arena_runs)]
@@ -205,25 +216,40 @@ def main() -> None:
         history = json.loads(history_path.read_text(encoding="utf-8"))
         if history:
             start_iter = int(history[-1]["iteration"]) + 1
-            best_arena_score = max(float(h["arena"]["score"]) for h in history if h.get("promoted"))
+            if int(history[0].get("iteration", -1)) == 0:
+                teacher_arena_score = float(history[0]["arena"]["score"])
+            promoted_NonGen0 = [
+                float(h["arena"]["score"])
+                for h in history
+                if h.get("promoted") and (int(h.get("iteration", 0)) > 0 or not args.large_model)
+            ]
+            if promoted_NonGen0:
+                best_arena_score = max(promoted_NonGen0)
             print(f"=== 再開モード: 世代 {start_iter} から続行 (現在ベスト score={best_arena_score:.2f}) ===")
     elif not args.fresh:
         # 初期データ・初期モデルがあれば取り込む
         if not buffer.list_shards() and args.init_npz and Path(args.init_npz).is_file():
-            buffer.import_external_npz(args.init_npz, iteration=0)
-            print(f"[Init] 既存データセットを取り込みました: {args.init_npz}")
-        if not best_ckpt.exists() and Path(args.init_ckpt).exists():
+            buffer.import_external_npz(args.init_npz, iteration=0, elite_pool_only=args.init_elite_only)
+            mode_note = "elite_pool専用アンカー" if args.init_elite_only else "gen_0000シャード"
+            print(f"[Init] 既存データセットを取り込みました ({mode_note}): {args.init_npz}")
+        if not best_ckpt.exists() and Path(args.init_ckpt).is_file() and not str(args.init_ckpt).lower().endswith(".json") and not args.large_model:
             shutil.copy2(args.init_ckpt, best_ckpt)
             print(f"[Init] 初期ベストモデルを配置しました: {args.init_ckpt} -> {best_ckpt}")
+        elif not best_ckpt.exists() and Path(args.init_ckpt).is_file() and not str(args.init_ckpt).lower().endswith(".json") and args.large_model:
+            # Large モデル指定時も初期モデルが既に同じ Large 構成なら引き継ぎ、旧 128d なら自己対戦教師用のみに使う
+            ic = torch.load(Path(args.init_ckpt), map_location="cpu", weights_only=False)
+            if int(ic.get("model_config", {}).get("d_model", 128)) == 192:
+                shutil.copy2(args.init_ckpt, best_ckpt)
+                print(f"[Init] 初期Largeモデルを配置しました: {args.init_ckpt} -> {best_ckpt}")
 
-        # 世代 0（ベースラインモデル）のアリーナ基準値を記録（全世代と同一評価条件で公平比較）
+        # 世代 0（ベースライン／教師モデル）のアリーナ基準値を記録（全世代と同一評価条件で公平比較）
         arena_eval_nn_weight = args.max_nn_weight if args.anneal_nn_weight else args.nn_weight
         arena_eval_map_weight = args.max_map_weight if args.anneal_map_weight else args.nn_map_weight
-        if best_ckpt.exists() and not history:
-            print("=== Gen 0（初期モデル）アリーナ基準計測 ===")
-            # 旧モデルは Map Afterstate 未学習のため Gen 0 基準は nn_map_weight=0.0 でも参考併記せず同一条件で計測する
+        gen0_eval_target: Path | str | None = best_ckpt if best_ckpt.exists() else (init_spec_str if has_init_spec else None)
+        if gen0_eval_target is not None and not history:
+            print("=== Gen 0（初期／教師モデル）アリーナ基準計測 ===")
             base_arena = evaluate_arena(
-                checkpoint_path=best_ckpt,
+                checkpoint_path=Path(gen0_eval_target),
                 a0_seeds=a0_val_seeds,
                 a20_seeds=a20_val_seeds,
                 workers=args.workers,
@@ -234,7 +260,9 @@ def main() -> None:
                 nn_map_weight=arena_eval_map_weight,
                 nn_battle_bonus=args.nn_battle_bonus,
             )
-            best_arena_score = float(base_arena["score"])
+            teacher_arena_score = float(base_arena["score"])
+            if best_ckpt.exists():
+                best_arena_score = teacher_arena_score
             _, buf_info = buffer.load_merged() if buffer.list_shards() else ({}, {"total_samples": 0, "unique_runs": 0})
             history.append(
                 {
@@ -283,9 +311,16 @@ def main() -> None:
             f"(curriculum={schedule}, nn_macro={cur_nn_weight}, nn_map={cur_map_weight}, nn_battle={args.nn_battle_bonus}) ================"
         )
 
-        # 1. 最新ベストモデルで自己対戦データ生成（--fresh の Gen 1 はモデル未作成なので最新版探索＋ヒューリスティックで収集）
-        use_best_for_sp = best_ckpt.exists() and (not args.fresh or it > 1 or bool(history))
-        evaluator = _open_evaluator(best_ckpt, args.eval_device) if use_best_for_sp else None
+        # 1. 自己対戦データ生成: 新アーキテクチャ候補 (best_ckpt) が初期教師水準 (teacher_arena_score - 1.5) に達するまでは
+        #    初期教師 (init_ckpt / アンサンブル) で高品質軌跡を生成し、到達後は best_ckpt 自身で自己進化させる
+        if best_ckpt.exists() and (teacher_arena_score < 0.0 or best_arena_score >= teacher_arena_score - 1.5):
+            sp_ckpt: Path | None = best_ckpt
+        elif has_init_spec:
+            sp_ckpt = Path(init_spec_str)
+        else:
+            sp_ckpt = best_ckpt if best_ckpt.exists() else None
+        use_best_for_sp = (sp_ckpt is not None) and (not args.fresh or it > 1 or bool(history))
+        evaluator = _open_evaluator(sp_ckpt, args.eval_device) if (use_best_for_sp and sp_ckpt is not None) else None
         sp_cfg = SelfPlayConfig(
             num_runs=args.runs_per_iter,
             start_seed=args.seed_offset + 10_000 + it * 10_000,
@@ -334,6 +369,12 @@ def main() -> None:
             epochs=args.epochs,
             batch_size=args.batch_size,
             lr=effective_lr,
+            d_model=(192 if args.large_model else 128),
+            nhead=(6 if args.large_model else 4),
+            num_layers=(4 if args.large_model else 3),
+            dim_feedforward=(512 if args.large_model else 256),
+            token_mask_prob=args.token_mask_prob,
+            max_samples_per_run_per_epoch=args.samples_per_run,
             ranking_weight=args.ranking_weight,
             duty_cycle=args.duty_cycle,
             use_gpu_guard=(not args.no_gpu_guard),

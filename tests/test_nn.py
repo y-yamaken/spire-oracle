@@ -192,3 +192,58 @@ def test_soft_span_blend_ranking_loss_and_rollout_td(tmp_path: Path) -> None:
     )
     assert out_ckpt.exists()
     assert "val_rank_acc" in metrics
+
+    # 3. elite_pool_only 取り込み + min_win_ratio 比例補完で勝率が目標比率へ自動調整されること
+    buf2 = ReplayBuffer(tmp_path / "buf_ratio", max_generations=4, max_samples=50_000, min_win_ratio=0.40)
+    win_ones = [1.0] * len(samples)
+    fl_ones = [1.0] * len(samples)
+    buf2.add_generation(99, samples, win_ones, fl_ones, bhp, bmask, [900 + r for r in rids])
+    elite_src = buf2.shard_path(99)
+
+    buf3 = ReplayBuffer(tmp_path / "buf_main", max_generations=4, max_samples=50_000, min_win_ratio=0.35)
+    buf3.import_external_npz(elite_src, elite_pool_only=True)
+    assert buf3.list_shards() == []
+    buf3.add_generation(1, samples, [0.0] * len(samples), fl, bhp, bmask, rids)
+    _, info3 = buf3.load_merged()
+    assert info3["elite_retained_runs"] >= 1
+    assert info3["sample_win_rate"] >= 0.30
+
+    # 4. 大容量モデル (192d x 4L) と既存モデル (128d x 3L) の異種混合 Deep Value Ensemble 推論が動作すること
+    large_ckpt = tmp_path / "large.pt"
+    large_metrics = train_from_buffer(
+        arrays=merged,
+        out_checkpoint=large_ckpt,
+        cfg=TrainConfig(
+            epochs=2,
+            batch_size=32,
+            d_model=192,
+            nhead=6,
+            num_layers=4,
+            dim_feedforward=512,
+            token_mask_prob=0.10,
+            max_samples_per_run_per_epoch=12,
+            use_gpu_guard=False,
+            device="cpu",
+        ),
+        verbose=False,
+    )
+    assert large_ckpt.exists()
+    assert "val_loss" in large_metrics
+
+    ens_spec = f"{out_ckpt}@0.4;{large_ckpt}@0.6"
+    ens_ev = OracleEvaluator.from_checkpoint(ens_spec, device="cpu")
+    assert len(ens_ev.models) == 2
+    st_sample = SpireEnvironment("IRONCLAD", seed=7, ascension=20).get_state()
+    p_ens = ens_ev.evaluate_state(st_sample)
+    assert 0.0 <= p_ens.win_prob <= 1.0
+    assert 0.0 <= p_ens.expected_floor <= 56.0
+
+    # 5. 単一 .pt ファイルへの自己完結型アンサンブルバンドル保存・復元で出力が完全一致すること
+    from spire_ai.nn.inference import save_ensemble_bundle
+
+    bundle_pt = save_ensemble_bundle(ens_spec, tmp_path / "bundled_best.pt", metrics={"score": 70.0})
+    bundle_ev = OracleEvaluator.from_checkpoint(bundle_pt, device="cpu")
+    assert len(bundle_ev.models) == 2
+    p_bundle = bundle_ev.evaluate_state(st_sample)
+    assert abs(p_bundle.win_prob - p_ens.win_prob) < 1e-6
+    assert abs(p_bundle.expected_floor - p_ens.expected_floor) < 1e-5

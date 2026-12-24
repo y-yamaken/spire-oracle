@@ -110,17 +110,82 @@ def blend_macro_scores(
     return out
 
 
+def _load_models_from_spec(
+    checkpoint_path: str | Path,
+    device: str | torch.device,
+) -> tuple[list[SpireOracleNet], list[float]]:
+    """単一チェックポイント、カンマ区切り複数パス、または JSON アンサンブル定義からモデル群と重みを復元する。"""
+    spec_str = str(checkpoint_path).strip()
+    entries: list[tuple[Path, float]] = []
+
+    if ";" in spec_str or ("," in spec_str and not Path(spec_str).exists()):
+        sep = ";" if ";" in spec_str else ","
+        for part in spec_str.split(sep):
+            item = part.strip()
+            if not item:
+                continue
+            if "@" in item:
+                p_s, w_s = item.rsplit("@", 1)
+                entries.append((Path(p_s.strip()), float(w_s)))
+            else:
+                entries.append((Path(item), 1.0))
+    elif spec_str.lower().endswith(".json") and Path(spec_str).is_file():
+        import json
+
+        manifest = json.loads(Path(spec_str).read_text(encoding="utf-8"))
+        base_dir = Path(spec_str).parent
+        for row in manifest.get("models", []):
+            p = Path(row["path"])
+            if not p.is_absolute() and not p.exists():
+                p = base_dir / p
+            entries.append((p, float(row.get("weight", 1.0))))
+    else:
+        entries.append((Path(spec_str), 1.0))
+
+    models: list[SpireOracleNet] = []
+    weights: list[float] = []
+    for path_i, w_i in entries:
+        ckpt = torch.load(path_i, map_location=device, weights_only=False)
+        if isinstance(ckpt, dict) and isinstance(ckpt.get("ensemble_members"), list) and ckpt["ensemble_members"]:
+            for mem in ckpt["ensemble_members"]:
+                m_cfg = OracleModelConfig.from_dict(mem.get("model_config", {}))
+                m = SpireOracleNet(m_cfg).to(device)
+                m.load_state_dict(mem["model_state_dict"])
+                m.eval()
+                models.append(m)
+                weights.append(max(1e-6, w_i * float(mem.get("weight", 1.0))))
+        else:
+            cfg = OracleModelConfig.from_dict(ckpt.get("model_config", {}))
+            m = SpireOracleNet(cfg).to(device)
+            m.load_state_dict(ckpt["model_state_dict"])
+            m.eval()
+            models.append(m)
+            weights.append(max(1e-6, w_i))
+
+    total_w = sum(weights)
+    norm_w = [w / total_w for w in weights]
+    return models, norm_w
+
+
 class OracleEvaluator:
-    """学習済み SpireOracleNet を使って状態辞書リストを高速バッチ推論するクラス。"""
+    """学習済み SpireOracleNet（単体または Deep Value Ensemble）を使って状態辞書リストを高速バッチ推論するクラス。"""
 
     def __init__(
         self,
         model: SpireOracleNet,
         device: str = "cpu",
+        extra_models: list[SpireOracleNet] | None = None,
+        weights: list[float] | None = None,
     ) -> None:
         self.device = torch.device(device)
-        self.model = model.to(self.device)
-        self.model.eval()
+        all_models = [model] + list(extra_models or [])
+        self.models = [m.to(self.device).eval() for m in all_models]
+        self.model = self.models[0]
+        if weights is not None and len(weights) == len(self.models):
+            tw = sum(weights)
+            self.weights = [w / tw for w in weights]
+        else:
+            self.weights = [1.0 / len(self.models)] * len(self.models)
         self.encoder = StateEncoder(version=self.model.config.arch_version)
 
     @classmethod
@@ -129,17 +194,13 @@ class OracleEvaluator:
         checkpoint_path: str | Path,
         device: str = "cpu",
     ) -> OracleEvaluator:
-        """保存済みチェックポイントから評価器を復元する（v2 / v3 自動判別）。"""
-        ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
-        cfg_dict = ckpt.get("model_config", {})
-        cfg = OracleModelConfig.from_dict(cfg_dict)
-        model = SpireOracleNet(cfg)
-        model.load_state_dict(ckpt["model_state_dict"])
-        return cls(model=model, device=device)
+        """保存済みチェックポイント（単一・カンマ区切り・JSONアンサンブル対応）から評価器を復元する。"""
+        models, norm_w = _load_models_from_spec(checkpoint_path, device)
+        return cls(model=models[0], device=device, extra_models=models[1:], weights=norm_w)
 
     @torch.inference_mode()
     def evaluate_encoded(self, encoded: list[EncodedState]) -> list[OraclePrediction]:
-        """エンコード済み状態リストを一括推論し、各状態の予測価値を返す。"""
+        """エンコード済み状態リストを一括推論し、各状態の予測価値（アンサンブル時は重み付き期待値）を返す。"""
         if not encoded:
             return []
         batch_np = self.encoder.collate(encoded)
@@ -147,18 +208,24 @@ class OracleEvaluator:
             k: torch.from_numpy(v).to(self.device, non_blocking=True)
             for k, v in batch_np.items()
         }
-        out = self.model(**batch_t)
-        win_probs = out["win_prob"].detach().cpu().numpy()
-        floors = out["floor_progress"].detach().cpu().numpy() * 56.0
-        battle_hps = out["battle_hp_ratio"].detach().cpu().numpy()
+        n = len(encoded)
+        win_acc = np.zeros(n, dtype=np.float64)
+        fl_acc = np.zeros(n, dtype=np.float64)
+        bhp_acc = np.zeros(n, dtype=np.float64)
+
+        for m, w in zip(self.models, self.weights):
+            out = m(**batch_t)
+            win_acc += out["win_prob"].detach().cpu().numpy() * w
+            fl_acc += (out["floor_progress"].detach().cpu().numpy() * 56.0) * w
+            bhp_acc += out["battle_hp_ratio"].detach().cpu().numpy() * w
 
         return [
             OraclePrediction(
-                win_prob=float(win_probs[i]),
-                expected_floor=float(floors[i]),
-                battle_hp_ratio=float(battle_hps[i]),
+                win_prob=float(win_acc[i]),
+                expected_floor=float(fl_acc[i]),
+                battle_hp_ratio=float(bhp_acc[i]),
             )
-            for i in range(len(encoded))
+            for i in range(n)
         ]
 
     @torch.inference_mode()
@@ -188,10 +255,18 @@ class BatchedOracleEvaluator:
         device: str = "cuda",
         max_batch_size: int = 256,
         max_wait_ms: float = 2.5,
+        extra_models: list[SpireOracleNet] | None = None,
+        weights: list[float] | None = None,
     ) -> None:
         self.device = torch.device(device)
-        self.model = model.to(self.device)
-        self.model.eval()
+        all_models = [model] + list(extra_models or [])
+        self.models = [m.to(self.device).eval() for m in all_models]
+        self.model = self.models[0]
+        if weights is not None and len(weights) == len(self.models):
+            tw = sum(weights)
+            self.weights = [w / tw for w in weights]
+        else:
+            self.weights = [1.0 / len(self.models)] * len(self.models)
         self.encoder = StateEncoder(version=self.model.config.arch_version)
         self.max_batch_size = max(1, int(max_batch_size))
         self.max_wait_sec = max(0.0002, float(max_wait_ms) / 1000.0)
@@ -223,16 +298,14 @@ class BatchedOracleEvaluator:
         max_batch_size: int = 256,
         max_wait_ms: float = 2.5,
     ) -> BatchedOracleEvaluator:
-        ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
-        cfg_dict = ckpt.get("model_config", {})
-        cfg = OracleModelConfig.from_dict(cfg_dict)
-        model = SpireOracleNet(cfg)
-        model.load_state_dict(ckpt["model_state_dict"])
+        models, norm_w = _load_models_from_spec(checkpoint_path, device)
         return cls(
-            model=model,
+            model=models[0],
             device=device,
             max_batch_size=max_batch_size,
             max_wait_ms=max_wait_ms,
+            extra_models=models[1:],
+            weights=norm_w,
         )
 
     def evaluate_encoded(self, encoded: list[EncodedState]) -> list[OraclePrediction]:
@@ -313,12 +386,15 @@ class BatchedOracleEvaluator:
                 k: torch.from_numpy(v).to(self.device, non_blocking=True)
                 for k, v in batch_np.items()
             }
+            win_probs = np.zeros(total_n, dtype=np.float64)
+            floors = np.zeros(total_n, dtype=np.float64)
+            battle_hps = np.zeros(total_n, dtype=np.float64)
             with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=self.amp_dtype):
-                out = self.model(**batch_t)
-
-            win_probs = out["win_prob"].float().detach().cpu().numpy()
-            floors = out["floor_progress"].float().detach().cpu().numpy() * 56.0
-            battle_hps = out["battle_hp_ratio"].float().detach().cpu().numpy()
+                for m, w in zip(self.models, self.weights):
+                    out = m(**batch_t)
+                    win_probs += out["win_prob"].float().detach().cpu().numpy() * w
+                    floors += (out["floor_progress"].float().detach().cpu().numpy() * 56.0) * w
+                    battle_hps += out["battle_hp_ratio"].float().detach().cpu().numpy() * w
 
             self.total_batches += 1
             self.total_states += total_n
@@ -357,3 +433,40 @@ def save_checkpoint(
         out_path,
     )
     return out_path
+
+
+def save_ensemble_bundle(
+    checkpoint_spec: str | Path,
+    out_path: str | Path,
+    metrics: dict[str, Any] | None = None,
+) -> Path:
+    """アンサンブル仕様（複数チェックポイントと重み）を単一の自己完結型 .pt ファイルへバンドル保存する。
+
+    トップレベルには最大重みメンバーの model_config / model_state_dict も保持するため、
+    単一チェックポイント形式を前提とする既存コードとも後方互換を保つ。
+    """
+    models, weights = _load_models_from_spec(checkpoint_spec, device="cpu")
+    members = [
+        {
+            "weight": float(w),
+            "model_config": m.config.to_dict(),
+            "model_state_dict": m.state_dict(),
+        }
+        for m, w in zip(models, weights)
+    ]
+    primary_idx = max(range(len(weights)), key=lambda i: weights[i])
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "epoch": 0,
+            "is_ensemble": True,
+            "num_members": len(members),
+            "model_config": members[primary_idx]["model_config"],
+            "model_state_dict": members[primary_idx]["model_state_dict"],
+            "ensemble_members": members,
+            "metrics": metrics or {},
+        },
+        dst,
+    )
+    return dst

@@ -58,20 +58,91 @@ def _active_input_keys(arrays_or_tensors: dict[str, Any]) -> tuple[str, ...]:
 class TrainConfig:
     """学習ハイパーパラメータと安全制御設定。"""
 
-    epochs: int = 18
+    epochs: int = 20
     batch_size: int = 512
     lr: float = 5e-4
-    weight_decay: float = 1e-2
+    weight_decay: float = 1.5e-2
     dropout: float = 0.20
+    d_model: int = 128
+    nhead: int = 4
+    num_layers: int = 3
+    dim_feedforward: int = 256
+    token_mask_prob: float = 0.10
+    max_samples_per_run_per_epoch: int = 28
+    battle_aux_weight: float = 0.35
     label_smoothing: float = 0.03
     ranking_weight: float = 0.40
     advantage_weighting: bool = False
-    patience: int = 4
+    patience: int = 5
     val_ratio: float = 0.15
     duty_cycle: float = 0.55
     use_gpu_guard: bool = True
     device: str = "auto"
     seed: int = 42
+
+
+def _build_epoch_sample_indices(
+    run_ids: np.ndarray,
+    global_feats: np.ndarray,
+    battle_mask: np.ndarray,
+    max_per_run: int,
+    battle_aux_weight: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """ラン単位の重複暗記と REWARDS/BATTLE 偏重を防ぐため、各ランから画面逆頻度重み付きでサブサンプリングする。"""
+    n = len(run_ids)
+    if max_per_run <= 0 or n <= max_per_run:
+        perm = rng.permutation(n)
+        return perm
+
+    screen_ids = np.clip(np.round(global_feats[:, 8] * 12.0).astype(np.int32), 0, 11)
+    counts = np.bincount(screen_ids, minlength=12).astype(np.float64)
+    inv_freq = 1.0 / np.sqrt(np.maximum(counts, 40.0))
+    sample_w = inv_freq[screen_ids]
+    is_battle = battle_mask > 0.5
+    sample_w = np.where(is_battle, sample_w * max(0.05, battle_aux_weight), sample_w)
+
+    # ラン ID ごとにソートして高速グループ分割し、Gumbel-Top-K トリックで一括重み付き非復元抽出
+    order = np.argsort(run_ids, kind="mergesort")
+    sorted_rids = run_ids[order]
+    split_pts = np.nonzero(sorted_rids[1:] != sorted_rids[:-1])[0] + 1
+    groups = np.split(order, split_pts)
+
+    u = np.clip(rng.random(n), 1e-9, 1.0 - 1e-9)
+    # Efraimidis-Spirakis 重み付き非復元サンプリングキー: u^(1/w) <=> log(u) / w
+    keys = np.log(u) / np.maximum(sample_w, 1e-8)
+
+    picked: list[np.ndarray] = []
+    for grp in groups:
+        if len(grp) <= max_per_run:
+            picked.append(grp)
+        else:
+            gk = keys[grp]
+            top_local = np.argpartition(gk, -max_per_run)[-max_per_run:]
+            picked.append(grp[top_local])
+
+    merged_idx = np.concatenate(picked, axis=0)
+    rng.shuffle(merged_idx)
+    return merged_idx
+
+
+def _apply_token_mask_dropout(
+    inputs: dict[str, torch.Tensor],
+    prob: float,
+) -> dict[str, torch.Tensor]:
+    """訓練時にカード・レリックトークンの一部をランダムマスクし、個別ランのデッキ指紋丸暗記を防ぐ。"""
+    if prob <= 0.0:
+        return inputs
+    out = dict(inputs)
+    if "card_mask" in out:
+        cm = out["card_mask"]
+        keep = torch.rand_like(cm, dtype=torch.float32) >= prob
+        out["card_mask"] = cm & keep
+    if "relic_mask" in out:
+        rm = out["relic_mask"]
+        keep_r = torch.rand_like(rm, dtype=torch.float32) >= (prob * 0.75)
+        out["relic_mask"] = rm & keep_r
+    return out
 
 
 class _TensorDictDataset(Dataset):
@@ -305,12 +376,25 @@ def train_from_buffer(
     n_train = len(train_idx)
     n_val = len(val_idx)
 
-    model_cfg = OracleModelConfig(dropout=cfg.dropout, arch_version=arch_version)
+    model_cfg = OracleModelConfig(
+        d_model=cfg.d_model,
+        nhead=cfg.nhead,
+        num_layers=cfg.num_layers,
+        dim_feedforward=cfg.dim_feedforward,
+        dropout=cfg.dropout,
+        arch_version=arch_version,
+    )
     model = SpireOracleNet(model_cfg).to(device)
     if warm_start_path is not None and Path(warm_start_path).exists():
         ckpt = torch.load(Path(warm_start_path), map_location=device, weights_only=False)
         ckpt_cfg = OracleModelConfig.from_dict(ckpt.get("model_config", {}))
-        if ckpt_cfg.arch_version == arch_version:
+        if (
+            ckpt_cfg.arch_version == arch_version
+            and ckpt_cfg.d_model == model_cfg.d_model
+            and ckpt_cfg.num_layers == model_cfg.num_layers
+            and ckpt_cfg.nhead == model_cfg.nhead
+            and ckpt_cfg.dim_feedforward == model_cfg.dim_feedforward
+        ):
             model.load_state_dict(ckpt["model_state_dict"])
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -327,16 +411,29 @@ def train_from_buffer(
     stale_epochs = 0
     t0 = time.perf_counter()
 
+    train_run_ids_np = np.ascontiguousarray(arrays["run_id"][train_idx])
+    train_g_np = np.ascontiguousarray(arrays["global_feats"][train_idx])
+    train_bm_np = np.ascontiguousarray(arrays["battle_mask"][train_idx])
+
     for epoch in range(1, cfg.epochs + 1):
         model.train()
         train_loss_sum = 0.0
-        perm = torch.randperm(n_train, device=device)
+        epoch_np_idx = _build_epoch_sample_indices(
+            run_ids=train_run_ids_np,
+            global_feats=train_g_np,
+            battle_mask=train_bm_np,
+            max_per_run=cfg.max_samples_per_run_per_epoch,
+            battle_aux_weight=cfg.battle_aux_weight,
+            rng=rng,
+        )
+        perm = torch.from_numpy(epoch_np_idx).to(device=device, dtype=torch.long)
+        n_epoch_samples = int(perm.size(0))
 
-        for start in range(0, n_train, cfg.batch_size):
+        for start in range(0, n_epoch_samples, cfg.batch_size):
             guard.begin_step()
             idx_slice = perm[start : start + cfg.batch_size]
             batch = {k: v.index_select(0, idx_slice) for k, v in train_tensors.items()}
-            inputs = {k: batch[k] for k in in_keys}
+            inputs = _apply_token_mask_dropout({k: batch[k] for k in in_keys}, cfg.token_mask_prob)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
@@ -359,7 +456,7 @@ def train_from_buffer(
 
         scheduler.step()
         val_metrics = _eval_gpu_tensors(model, val_tensors, batch_size=max(512, cfg.batch_size), use_amp=use_amp)
-        train_loss = train_loss_sum / max(1, n_train)
+        train_loss = train_loss_sum / max(1, n_epoch_samples)
 
         mark = ""
         if val_metrics["val_loss"] < best_val_loss - 1e-4:

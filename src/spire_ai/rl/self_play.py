@@ -433,7 +433,25 @@ def _play_one_self_play_run(
                 top_k=cfg.macro_top_k,
                 rng=rng,
             )
-            if screen_name in (
+            # 自明な報酬回収ボタン連打 (Take Gold/Potion/Relic, Open Card Reward) や Enter Shop / Confirm による
+            # 同一デッキ状態の過剰重複記録を防ぎ、純粋な意思決定ポイントのみを記録する
+            chosen_act = next((a for a in legal_actions if a.index == action_idx), None)
+            chosen_lbl = chosen_act.label if chosen_act is not None else ""
+            is_trivial_ui_step = (
+                len(legal_actions) <= 1
+                or (
+                    screen_name == "REWARDS"
+                    and (
+                        chosen_lbl.startswith("Take Gold")
+                        or chosen_lbl.startswith("Take Potion:")
+                        or chosen_lbl.startswith("Open Card Reward")
+                        or (chosen_lbl.startswith("Take Relic:") and len(legal_actions) <= 2)
+                    )
+                )
+                or (screen_name == "SHOP_ROOM" and chosen_lbl.startswith("Enter Shop"))
+                or (screen_name == "CARD_SELECT" and chosen_lbl.startswith("Confirm"))
+            )
+            if not is_trivial_ui_step and screen_name in (
                 "MAP_SCREEN",
                 "REWARDS",
                 "BOSS_RELIC_REWARDS",
@@ -442,7 +460,6 @@ def _play_one_self_play_run(
                 "SHOP_ROOM",
                 "EVENT_SCREEN",
             ):
-                chosen_act = next((a for a in legal_actions if a.index == action_idx), None)
                 allow_map_aft = (screen_name == "MAP_SCREEN") and encoder.supports_map_features
                 aft_state = (
                     build_sim_macro_afterstate(state, chosen_act, allow_map_afterstate=allow_map_aft)

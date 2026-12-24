@@ -55,6 +55,7 @@ class ReplayBuffer:
         max_samples: int = 320_000,
         max_elite_samples: int = 120_000,
         elite_floor_threshold: float = 33.0,
+        min_win_ratio: float = 0.0,
     ) -> None:
         self.buffer_dir = Path(buffer_dir)
         self.buffer_dir.mkdir(parents=True, exist_ok=True)
@@ -62,6 +63,7 @@ class ReplayBuffer:
         self.max_samples = max_samples
         self.max_elite_samples = max_elite_samples
         self.elite_floor_threshold = elite_floor_threshold
+        self.min_win_ratio = max(0.0, min(0.75, float(min_win_ratio)))
 
     def shard_path(self, iteration: int) -> Path:
         return self.buffer_dir / f"gen_{iteration:04d}.npz"
@@ -128,14 +130,14 @@ class ReplayBuffer:
         else:
             merged = new_elite
 
-        # 上限超過時は「勝利 > 高到達フロア > 新しい世代」の優先順でラン単位に保持
+        # 上限超過時は「高アセンション勝利 > 通常勝利 > 高到達フロア > 新しい世代」の優先順でラン単位に保持
         n_cur = len(merged["target_win"])
         if n_cur > self.max_elite_samples:
             rids = merged["run_id"]
             uniq_rids, first_idx = np.unique(rids, return_index=True)
-            # ランごとの優先度スコア: 勝利(+1000) + 到達フロア(0..56) + 世代新しさ微小項
+            asc_bonus = np.round(merged["global_feats"][first_idx, 6] * 20.0) * 20.0
             priorities = (
-                merged["target_win"][first_idx] * 1000.0
+                (merged["target_win"][first_idx] >= 0.5).astype(np.float64) * (1000.0 + asc_bonus)
                 + merged["target_floor"][first_idx] * 56.0
                 + (uniq_rids.astype(np.float64) / 1e9)
             )
@@ -156,13 +158,26 @@ class ReplayBuffer:
 
         np.savez_compressed(pool_path, **merged)
 
-    def import_external_npz(self, npz_path: str | Path, iteration: int = 0) -> Path:
-        """外部 .npz を指定世代シャードとして取り込む。"""
+    def import_external_npz(
+        self,
+        npz_path: str | Path,
+        iteration: int = 0,
+        elite_pool_only: bool = False,
+    ) -> Path:
+        """外部 .npz を取り込む。elite_pool_only=True の場合は通常シャードを汚染せずエリートプールのみに登録する。"""
         src = Path(npz_path)
-        dst = self.shard_path(iteration)
         with np.load(src) as data:
             avail_keys = [k for k in BASE_BUFFER_KEYS + V3_EXTRA_KEYS if k in data.files]
             arrays = {k: data[k] for k in avail_keys}
+        if elite_pool_only:
+            # 通常世代の run_id (>0) と衝突しない負の run_id を保証してエリートプールのみへ格納
+            rids = arrays["run_id"].astype(np.int64)
+            if np.any(rids >= 0):
+                rids = -np.abs(rids) - 1
+            arrays["run_id"] = rids
+            self._update_elite_pool(arrays)
+            return self.elite_pool_path()
+        dst = self.shard_path(iteration)
         offset = iteration * 100_000
         arrays["run_id"] = arrays["run_id"].astype(np.int64) + offset
         np.savez_compressed(dst, **arrays)
@@ -197,7 +212,10 @@ class ReplayBuffer:
             sl = slice(n_recent - recent_cap, n_recent)
             merged = {k: v[sl] for k, v in merged.items()}
 
-        # 通常ウィンドウから押し出された過去世代のエリート（勝利・高到達）ランを補完結合
+        # エリートプールからの補完結合
+        # - min_win_ratio > 0 の場合: On-Policy の不偏敗北分布 (Act 1..4 全階層) を一切歪めないよう、
+        #   不足する「純粋勝利ラン (target_win >= 0.5)」のみを N に比例した必要量 E = (r*N - W)/(1 - r) だけ高アセンション優先で補完する。
+        #   これにより初期世代でのエリート過剰流入 (生存者バイアス) と後半世代での勝率希釈 (負例バイアス) を同時に防ぐ。
         elite_added_samples = 0
         elite_added_runs = 0
         pool_path = self.elite_pool_path()
@@ -206,7 +224,35 @@ class ReplayBuffer:
                 if all(k in ez.files for k in active_keys):
                     active_rids = np.unique(merged["run_id"])
                     extra_mask = ~np.isin(ez["run_id"], active_rids)
-                    if np.any(extra_mask):
+                    if self.min_win_ratio > 0.0:
+                        n_cur = len(merged["target_win"])
+                        w_cur = float((merged["target_win"] >= 0.5).sum())
+                        need_win = int(max(0.0, (self.min_win_ratio * n_cur - w_cur) / max(0.05, 1.0 - self.min_win_ratio)))
+                        win_extra_mask = extra_mask & (ez["target_win"] >= 0.5)
+                        if need_win > 0 and np.any(win_extra_mask):
+                            cand_rids = ez["run_id"][win_extra_mask]
+                            uniq_rids, first_idx = np.unique(cand_rids, return_index=True)
+                            _, counts = np.unique(cand_rids, return_counts=True)
+                            cand_g = ez["global_feats"][win_extra_mask]
+                            asc_sc = np.round(cand_g[first_idx, 6] * 20.0) * 100.0 + (uniq_rids.astype(np.float64) * 1e-6)
+                            order = np.argsort(-asc_sc)
+                            chosen_rids: list[int] = []
+                            acc = 0
+                            for idx_o in order:
+                                chosen_rids.append(int(uniq_rids[idx_o]))
+                                acc += int(counts[idx_o])
+                                if acc >= need_win:
+                                    break
+                            pick_mask = win_extra_mask & np.isin(ez["run_id"], np.asarray(chosen_rids, dtype=np.int64))
+                            if np.any(pick_mask):
+                                extra = {k: ez[k][pick_mask] for k in active_keys}
+                                elite_added_samples = int(len(extra["target_win"]))
+                                elite_added_runs = int(len(chosen_rids))
+                                merged = {
+                                    k: np.concatenate([extra[k], merged[k]], axis=0)
+                                    for k in active_keys
+                                }
+                    elif np.any(extra_mask):
                         extra = {k: ez[k][extra_mask] for k in active_keys}
                         elite_added_samples = int(len(extra["target_win"]))
                         elite_added_runs = int(len(np.unique(extra["run_id"])))
