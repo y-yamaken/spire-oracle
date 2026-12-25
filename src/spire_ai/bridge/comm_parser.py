@@ -518,6 +518,29 @@ def parse_comm_message(msg: dict[str, Any]) -> tuple[dict[str, Any], list[CommAc
             "draw_pile_size": len(combat.get("draw_pile") or []),
             "discard_pile_size": len(combat.get("discard_pile") or []),
             "exhaust_pile_size": len(combat.get("exhaust_pile") or []),
+            "active_powers": [
+                {
+                    "id": resolve_card_vocab_id({"name": cname}, cname),
+                    "name": cname,
+                    "amount": amt,
+                }
+                for cname, amt in (
+                    ("Corruption", 1 if _power_amount(p_powers, "Corruption") > 0 or any("corruption" in str(pw.get("id", "")).lower() for pw in p_powers if isinstance(pw, dict)) else 0),
+                    ("Barricade", 1 if _power_amount(p_powers, "Barricade") > 0 or any("barricade" in str(pw.get("id", "")).lower() for pw in p_powers if isinstance(pw, dict)) else 0),
+                    ("Feel No Pain", _power_amount(p_powers, "Feel No Pain")),
+                    ("Dark Embrace", _power_amount(p_powers, "Dark Embrace")),
+                    ("Demon Form", _power_amount(p_powers, "Demon Form")),
+                    ("Metallicize", _power_amount(p_powers, "Metallicize") + _power_amount(p_powers, "Plated Armor")),
+                    ("Evolve", _power_amount(p_powers, "Evolve")),
+                    ("Fire Breathing", _power_amount(p_powers, "Fire Breathing")),
+                    ("Juggernaut", _power_amount(p_powers, "Juggernaut")),
+                    ("Rupture", _power_amount(p_powers, "Rupture")),
+                    ("Brutality", _power_amount(p_powers, "Brutality")),
+                    ("Combust", _power_amount(p_powers, "Combust")),
+                    ("Buffer", _power_amount(p_powers, "Buffer")),
+                )
+                if amt > 0
+            ],
             "monsters": monster_list,
             "total_incoming_damage": total_incoming,
         }

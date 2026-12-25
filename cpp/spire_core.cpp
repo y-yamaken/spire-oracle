@@ -1270,7 +1270,8 @@ public:
         int intra_turn_beam = 24,
         int inter_turn_beam = 4,
         int max_actions_per_turn = 14,
-        std::uint64_t rng_seed = 42
+        std::uint64_t rng_seed = 42,
+        const std::vector<double> &eval_weights = {}
     ) const {
         if (!inBattle) {
             throw std::runtime_error("戦闘中ではない状態で search_battle() が呼ばれました。");
@@ -1285,9 +1286,97 @@ public:
         cfg.is_boss = isBossEncounter(bc.encounter);
         cfg.is_heart = (bc.encounter == MonsterEncounter::THE_HEART);
         cfg.rng_seed = rng_seed;
+        if (!eval_weights.empty()) {
+            cfg.weights = CombatEvalWeights::fromVector(eval_weights);
+        }
 
         py::gil_scoped_release release;
         return searchBattleDeterminized(bc, cfg);
+    }
+
+    // 現在の戦闘盤面から戦闘終了（または max_steps）まで C++ 内部で一括プレイアウトする（戦闘評価重み学習用・GIL完全解放）
+    py::dict playoutBattle(
+        int determinizations = 4,
+        int lookahead_turns = 2,
+        int intra_turn_beam = 24,
+        int inter_turn_beam = 4,
+        int max_actions_per_turn = 14,
+        std::uint64_t rng_seed = 42,
+        const std::vector<double> &eval_weights = {},
+        int max_steps = 400,
+        bool fast_proxy = false
+    ) const {
+        if (!inBattle) {
+            throw std::runtime_error("戦闘中ではない状態で playout_battle() が呼ばれました。");
+        }
+        CombatEvalWeights weights = eval_weights.empty()
+            ? getDefaultCombatEvalWeights()
+            : CombatEvalWeights::fromVector(eval_weights);
+
+        BattleContext simBc = bc;
+        const bool isElite = (gc.curRoom == Room::ELITE);
+        const bool isBoss = isBossEncounter(simBc.encounter);
+        const bool isHeart = (simBc.encounter == MonsterEncounter::THE_HEART);
+        const int startHp = simBc.player.curHp;
+        const int maxHpVal = std::max(1, simBc.player.maxHp);
+        const int startPotions = countPotions(simBc) - countFairyPotions(simBc);
+        const int startFairies = countFairyPotions(simBc);
+
+        int stepsTaken = 0;
+        {
+            py::gil_scoped_release release;
+            // プレイアウト自体も未公開山札順・モンスターAI乱数を rng_seed で再サンプリングし、真のシードへの過学習を防ぐ
+            determinizeBattleContext(simBc, rng_seed ^ 0x9e3779b97f4a7c15ULL);
+
+            while (simBc.outcome == Outcome::UNDECIDED && stepsTaken < max_steps) {
+                const auto legal = enumerateBattleActions(simBc);
+                if (legal.empty()) {
+                    break;
+                }
+                int chosenIdx = 0;
+                if (legal.size() > 1) {
+                    CombatSearchConfig cfg;
+                    cfg.determinizations = determinizations;
+                    cfg.lookahead_turns = lookahead_turns;
+                    cfg.intra_turn_beam = intra_turn_beam;
+                    cfg.inter_turn_beam = inter_turn_beam;
+                    cfg.max_actions_per_turn = max_actions_per_turn;
+                    cfg.is_elite = isElite;
+                    cfg.is_boss = isBoss;
+                    cfg.is_heart = isHeart;
+                    cfg.allow_heart_budget_boost = !fast_proxy;
+                    cfg.rng_seed = rng_seed * 1000003ULL + static_cast<std::uint64_t>(stepsTaken) * 9176ULL + 17ULL;
+                    cfg.weights = weights;
+                    const auto res = searchBattleDeterminized(simBc, cfg);
+                    chosenIdx = res.best_action_index;
+                }
+                if (chosenIdx < 0 || chosenIdx >= static_cast<int>(legal.size())) {
+                    chosenIdx = 0;
+                }
+                legal[chosenIdx].execute(simBc);
+                ++stepsTaken;
+            }
+        }
+
+        const bool won = (simBc.outcome == Outcome::PLAYER_VICTORY);
+        const int endHp = won ? simBc.player.curHp : 0;
+        const int endFairies = countFairyPotions(simBc);
+        const int endPotions = countPotions(simBc) - endFairies;
+
+        py::dict out;
+        out["won"] = won;
+        out["outcome"] = battleOutcomeToString(simBc.outcome);
+        out["start_hp"] = startHp;
+        out["end_hp"] = endHp;
+        out["max_hp"] = maxHpVal;
+        out["turn"] = simBc.turn;
+        out["steps"] = stepsTaken;
+        out["potions_used"] = std::max(0, startPotions - endPotions);
+        out["fairies_used"] = std::max(0, startFairies - endFairies);
+        out["is_elite"] = isElite;
+        out["is_boss"] = isBoss;
+        out["is_heart"] = isHeart;
+        return out;
     }
 
     bool isInBattle() const { return inBattle; }
@@ -1520,6 +1609,31 @@ public:
             }
             b["monsters"] = monsterList;
             b["total_incoming_damage"] = totalIncomingDamage;
+
+            py::list powerList;
+            auto pushPwr = [&](CardId cid, const char *pname, int amt) {
+                if (amt > 0) {
+                    py::dict pd;
+                    pd["id"] = static_cast<int>(cid);
+                    pd["name"] = pname;
+                    pd["amount"] = amt;
+                    powerList.append(std::move(pd));
+                }
+            };
+            pushPwr(CardId::CORRUPTION, "Corruption", bc.player.hasStatus<PlayerStatus::CORRUPTION>() ? 1 : 0);
+            pushPwr(CardId::BARRICADE, "Barricade", bc.player.hasStatus<PlayerStatus::BARRICADE>() ? 1 : 0);
+            pushPwr(CardId::FEEL_NO_PAIN, "Feel No Pain", bc.player.getStatus<PlayerStatus::FEEL_NO_PAIN>());
+            pushPwr(CardId::DARK_EMBRACE, "Dark Embrace", bc.player.getStatus<PlayerStatus::DARK_EMBRACE>());
+            pushPwr(CardId::DEMON_FORM, "Demon Form", bc.player.getStatus<PlayerStatus::DEMON_FORM>());
+            pushPwr(CardId::METALLICIZE, "Metallicize", bc.player.getStatus<PlayerStatus::METALLICIZE>() + bc.player.getStatus<PlayerStatus::PLATED_ARMOR>());
+            pushPwr(CardId::EVOLVE, "Evolve", bc.player.getStatus<PlayerStatus::EVOLVE>());
+            pushPwr(CardId::FIRE_BREATHING, "Fire Breathing", bc.player.getStatus<PlayerStatus::FIRE_BREATHING>());
+            pushPwr(CardId::JUGGERNAUT, "Juggernaut", bc.player.getStatus<PlayerStatus::JUGGERNAUT>());
+            pushPwr(CardId::RUPTURE, "Rupture", bc.player.getStatus<PlayerStatus::RUPTURE>());
+            pushPwr(CardId::BRUTALITY, "Brutality", bc.player.getStatus<PlayerStatus::BRUTALITY>());
+            pushPwr(CardId::COMBUST, "Combust", bc.player.getStatus<PlayerStatus::COMBUST>());
+            pushPwr(CardId::BUFFER, "Buffer", bc.player.getStatus<PlayerStatus::BUFFER>());
+            b["active_powers"] = std::move(powerList);
             d["battle"] = b;
         } else {
             // 非戦闘画面の構造化情報
@@ -1914,7 +2028,67 @@ static py::dict encodeBattleDictPy(
     }
     b["monsters"] = monsterList;
     b["total_incoming_damage"] = totalIncomingDamage;
+
+    py::list powerList;
+    auto pushPwr = [&](CardId cid, const char *pname, int amt) {
+        if (amt > 0) {
+            py::dict pd;
+            pd["id"] = static_cast<int>(cid);
+            pd["name"] = pname;
+            pd["amount"] = amt;
+            powerList.append(std::move(pd));
+        }
+    };
+    pushPwr(CardId::CORRUPTION, "Corruption", bc.player.hasStatus<PlayerStatus::CORRUPTION>() ? 1 : 0);
+    pushPwr(CardId::BARRICADE, "Barricade", bc.player.hasStatus<PlayerStatus::BARRICADE>() ? 1 : 0);
+    pushPwr(CardId::FEEL_NO_PAIN, "Feel No Pain", bc.player.getStatus<PlayerStatus::FEEL_NO_PAIN>());
+    pushPwr(CardId::DARK_EMBRACE, "Dark Embrace", bc.player.getStatus<PlayerStatus::DARK_EMBRACE>());
+    pushPwr(CardId::DEMON_FORM, "Demon Form", bc.player.getStatus<PlayerStatus::DEMON_FORM>());
+    pushPwr(CardId::METALLICIZE, "Metallicize", bc.player.getStatus<PlayerStatus::METALLICIZE>() + bc.player.getStatus<PlayerStatus::PLATED_ARMOR>());
+    pushPwr(CardId::EVOLVE, "Evolve", bc.player.getStatus<PlayerStatus::EVOLVE>());
+    pushPwr(CardId::FIRE_BREATHING, "Fire Breathing", bc.player.getStatus<PlayerStatus::FIRE_BREATHING>());
+    pushPwr(CardId::JUGGERNAUT, "Juggernaut", bc.player.getStatus<PlayerStatus::JUGGERNAUT>());
+    pushPwr(CardId::RUPTURE, "Rupture", bc.player.getStatus<PlayerStatus::RUPTURE>());
+    pushPwr(CardId::BRUTALITY, "Brutality", bc.player.getStatus<PlayerStatus::BRUTALITY>());
+    pushPwr(CardId::COMBUST, "Combust", bc.player.getStatus<PlayerStatus::COMBUST>());
+    pushPwr(CardId::BUFFER, "Buffer", bc.player.getStatus<PlayerStatus::BUFFER>());
+    b["active_powers"] = std::move(powerList);
     return b;
+}
+
+// 決定化ホライゾン到達葉ノード（ターン開始境界または戦闘終了盤面）を StateEncoder 用 Python 辞書へ変換する
+static py::dict encodeHorizonLeafPy(
+    const BattleContext &leafBc,
+    bool isElite,
+    bool isBoss,
+    bool isHeart
+) {
+    py::dict item;
+    item["cur_hp"] = leafBc.player.curHp;
+    item["max_hp"] = std::max(1, leafBc.player.maxHp);
+    const bool undecided = (leafBc.outcome == Outcome::UNDECIDED);
+    item["outcome"] =
+        leafBc.outcome == Outcome::PLAYER_VICTORY ? "VICTORY" :
+        leafBc.outcome == Outcome::PLAYER_LOSS ? "LOSS" : "UNDECIDED";
+    item["in_battle"] = undecided;
+    item["screen_state"] = undecided ? "BATTLE" : "REWARDS";
+
+    py::list potList;
+    for (int i = 0; i < leafBc.potionCapacity; ++i) {
+        if (leafBc.potions[i] != Potion::EMPTY_POTION_SLOT && leafBc.potions[i] != Potion::INVALID) {
+            py::dict pd;
+            pd["slot"] = i;
+            pd["id"] = static_cast<int>(leafBc.potions[i]);
+            pd["name"] = getPotionName(leafBc.potions[i]);
+            potList.append(std::move(pd));
+        }
+    }
+    item["potions"] = std::move(potList);
+    item["potion_capacity"] = leafBc.potionCapacity;
+    if (undecided) {
+        item["battle"] = encodeBattleDictPy(leafBc, isElite, isBoss, isHeart);
+    }
+    return item;
 }
 
 // Python 辞書（CommunicationMod 戦闘スナップショット）を C++ BattleSnapshotInput へ変換する
@@ -2053,7 +2227,8 @@ static CombatSearchResult searchBattleSnapshotPy(
     int intra_turn_beam = 24,
     int inter_turn_beam = 4,
     int max_actions_per_turn = 14,
-    std::uint64_t rng_seed = 42
+    std::uint64_t rng_seed = 42,
+    const std::vector<double> &eval_weights = {}
 ) {
     const BattleSnapshotInput snap = parseBattleSnapshotPy(snapDict);
 
@@ -2074,6 +2249,9 @@ static CombatSearchResult searchBattleSnapshotPy(
     cfg.is_boss = snap.is_boss;
     cfg.is_heart = snap.is_heart;
     cfg.rng_seed = rng_seed;
+    if (!eval_weights.empty()) {
+        cfg.weights = CombatEvalWeights::fromVector(eval_weights);
+    }
 
     CombatSearchResult result;
     {
@@ -2098,6 +2276,21 @@ static CombatSearchResult searchBattleSnapshotPy(
 PYBIND11_MODULE(spire_core, m) {
     m.doc() = "Slay the Spire 高速 C++ シミュレーター & 戦闘探索拡張 (sts_lightspeed ベース)";
 
+    m.def("combat_eval_weight_names", &spire::CombatEvalWeights::names,
+          "戦闘評価重みベクトルの各次元名リストを返す");
+
+    m.def("get_default_combat_eval_weights", []() {
+        return spire::getDefaultCombatEvalWeights().toVector();
+    }, "現在のデフォルト戦闘評価重みベクトル (16次元) を返す");
+
+    m.def("set_default_combat_eval_weights", [](const std::vector<double> &v) {
+        if (v.empty()) {
+            spire::setDefaultCombatEvalWeights(spire::CombatEvalWeights{});
+        } else {
+            spire::setDefaultCombatEvalWeights(spire::CombatEvalWeights::fromVector(v));
+        }
+    }, py::arg("weights"), "デフォルト戦闘評価重みベクトル (16次元) を更新する（空リストで初期値 1.0 にリセット）");
+
     m.def("search_battle_snapshot", &spire::searchBattleSnapshotPy,
           py::arg("snapshot"),
           py::arg("determinizations") = 8,
@@ -2106,6 +2299,7 @@ PYBIND11_MODULE(spire_core, m) {
           py::arg("inter_turn_beam") = 4,
           py::arg("max_actions_per_turn") = 14,
           py::arg("rng_seed") = 42,
+          py::arg("eval_weights") = std::vector<double>{},
           "実ゲーム（CommunicationMod）戦闘スナップショットから C++ 先読み探索を実行する");
 
     m.def("simulate_battle_snapshot_afterstates", &spire::simulateBattleSnapshotAfterstatesPy,
@@ -2170,7 +2364,14 @@ PYBIND11_MODULE(spire_core, m) {
         .def_readonly("expected_damage", &spire::CandidateEval::expected_damage)
         .def_readonly("win_rate", &spire::CandidateEval::win_rate)
         .def_readonly("lethal_rate", &spire::CandidateEval::lethal_rate)
-        .def_readonly("sample_pv", &spire::CandidateEval::sample_pv);
+        .def_readonly("sample_pv", &spire::CandidateEval::sample_pv)
+        .def("get_leaf_states", [](const spire::CandidateEval &c) {
+            py::list out;
+            for (const auto &lbc : c.sample_leaves) {
+                out.append(spire::encodeHorizonLeafPy(lbc, c.is_elite, c.is_boss, c.is_heart));
+            }
+            return out;
+        });
 
     py::class_<spire::CombatSearchResult>(m, "CombatSearchResult")
         .def_readonly("best_action_index", &spire::CombatSearchResult::best_action_index)
@@ -2195,7 +2396,18 @@ PYBIND11_MODULE(spire_core, m) {
              py::arg("intra_turn_beam") = 24,
              py::arg("inter_turn_beam") = 4,
              py::arg("max_actions_per_turn") = 14,
-             py::arg("rng_seed") = 42)
+             py::arg("rng_seed") = 42,
+             py::arg("eval_weights") = std::vector<double>{})
+        .def("playout_battle", &spire::SpireEnv::playoutBattle,
+             py::arg("determinizations") = 4,
+             py::arg("lookahead_turns") = 2,
+             py::arg("intra_turn_beam") = 24,
+             py::arg("inter_turn_beam") = 4,
+             py::arg("max_actions_per_turn") = 14,
+             py::arg("rng_seed") = 42,
+             py::arg("eval_weights") = std::vector<double>{},
+             py::arg("max_steps") = 400,
+             py::arg("fast_proxy") = false)
         .def("is_in_battle", &spire::SpireEnv::isInBattle)
         .def("is_done", &spire::SpireEnv::isDone)
         .def("outcome", &spire::SpireEnv::outcome)

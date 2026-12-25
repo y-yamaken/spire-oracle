@@ -18,7 +18,12 @@ from spire_ai.afterstate import build_sim_macro_afterstate
 from spire_ai.env import SpireEnvironment
 from spire_ai.macro import MacroStrategy
 from spire_ai.nn.encoder import EncodedState, StateEncoder
-from spire_ai.nn.inference import OracleEvaluator, OraclePrediction, blend_macro_scores
+from spire_ai.nn.inference import (
+    OracleEvaluator,
+    OraclePrediction,
+    blend_macro_scores,
+    score_combat_horizon_leaves,
+)
 
 
 @dataclass(frozen=True)
@@ -311,7 +316,6 @@ def _play_one_self_play_run(
 
     was_in_battle = False
     last_battle_turn = -1
-    turn_afterstate_samples = 0
     rollouts_used = 0
     last_rollout_key: tuple[int, str] | None = None
     step_counter = 0
@@ -327,9 +331,7 @@ def _play_one_self_play_run(
                 target_battle_hp[idx] = end_hp_ratio
             battle_indices.clear()
             last_battle_turn = -1
-            turn_afterstate_samples = 0
 
-        record_post_battle_afterstate = False
         if in_battle:
             b_state = env.get_state()
             if env.turn != last_battle_turn:
@@ -338,7 +340,6 @@ def _play_one_self_play_run(
                 target_battle_hp.append(0.0)
                 battle_mask.append(1.0)
                 last_battle_turn = env.turn
-                turn_afterstate_samples = 0
 
             is_boss = bool(b_state["battle"]["is_boss"])
             is_elite = bool(b_state["battle"]["is_elite"])
@@ -354,29 +355,26 @@ def _play_one_self_play_run(
             )
             action_idx = search_out.best_action_index
             if len(search_out.candidates) >= 2 and (cfg.nn_battle_bonus > 0.0 or cfg.battle_temperature > 0.0):
-                record_post_battle_afterstate = (cfg.nn_battle_bonus > 0.0)
+                leaf_bonuses = (
+                    score_combat_horizon_leaves(
+                        base_state=b_state,
+                        candidates=search_out.candidates,
+                        evaluator=evaluator,
+                        nn_battle_bonus=cfg.nn_battle_bonus,
+                        top_k=cfg.nn_battle_top_k,
+                    )
+                    if (evaluator is not None and cfg.nn_battle_bonus > 0.0)
+                    else {}
+                )
                 top_sc = search_out.candidates[0].mean_score
-                margin = max(80.0, cfg.nn_battle_bonus * 1.5)
-                close_cands = [
-                    c for c in search_out.candidates[: cfg.nn_battle_top_k]
-                    if (top_sc - c.mean_score) <= margin
-                ]
-                if len(close_cands) >= 2:
-                    scored_battle: list[tuple[float, int]] = []
-                    if evaluator is not None and cfg.nn_battle_bonus > 0.0:
-                        after_states = []
-                        for c in close_cands:
-                            sim = env.clone()
-                            sim.step(c.action_index)
-                            aft_s = sim.get_state()
-                            aft_s["outcome"] = sim.outcome
-                            after_states.append(aft_s)
-                        preds = evaluator.evaluate_states(after_states)
-                        for c, p, aft_s in zip(close_cands, preds, after_states):
-                            total = c.mean_score + p.battle_value_for_afterstate(aft_s) * cfg.nn_battle_bonus
-                            scored_battle.append((total, c.action_index))
-                    else:
-                        scored_battle = [(c.mean_score, c.action_index) for c in close_cands]
+                margin = min(95.0, max(45.0, cfg.nn_battle_bonus * 0.25)) if cfg.nn_battle_bonus > 0.0 else 80.0
+                scored_battle: list[tuple[float, int]] = []
+                for idx_c, c in enumerate(search_out.candidates[: cfg.nn_battle_top_k]):
+                    if (top_sc - c.mean_score) > margin and idx_c not in leaf_bonuses:
+                        continue
+                    bonus_sc = leaf_bonuses[idx_c][0] if idx_c in leaf_bonuses else 0.0
+                    scored_battle.append((c.mean_score + bonus_sc, c.action_index))
+                if len(scored_battle) >= 1:
                     scored_battle.sort(key=lambda x: x[0], reverse=True)
                     action_idx = _sample_softmax_topk(
                         scored_battle,
@@ -484,23 +482,8 @@ def _play_one_self_play_run(
                         battle_mask.append(0.0)
 
         was_in_battle = in_battle
-        prev_turn = env.turn if in_battle else -1
         env.step(action_idx)
         step_counter += 1
-
-        # 推論時の戦闘 Afterstate（1手実行後のターン途中盤面）と学習分布を完全一致させるため、
-        # 同一ターン内の複数候補選択後盤面も各ターン最大 2 サンプル記録する（ターン遷移時は次ループ先頭で記録される）
-        if (
-            record_post_battle_afterstate
-            and env.is_in_battle
-            and env.turn == prev_turn
-            and turn_afterstate_samples < 2
-        ):
-            samples.append(encoder.encode(env.get_state()))
-            battle_indices.append(len(samples) - 1)
-            target_battle_hp.append(0.0)
-            battle_mask.append(1.0)
-            turn_afterstate_samples += 1
 
     if battle_indices:
         end_hp_ratio = 0.0 if env.outcome == "LOSS" else max(0.0, min(1.0, env.cur_hp / max(1, env.max_hp)))

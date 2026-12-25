@@ -171,10 +171,11 @@ def _extract_map_features(state: dict[str, Any]) -> np.ndarray:
 class StateEncoder:
     """SpireEnvironment.get_state() をトークン配列へ変換するエンコーダ（version=2 or 3）。"""
 
-    def __init__(self, version: int = 3) -> None:
+    def __init__(self, version: int = 3, encode_active_powers: bool = False) -> None:
         if version not in (2, 3):
             raise ValueError(f"未対応の StateEncoder バージョンです: {version}")
         self.version = version
+        self.encode_active_powers = encode_active_powers
 
     @property
     def supports_map_features(self) -> bool:
@@ -298,6 +299,22 @@ class StateEncoder:
                             card_feats[cursor, 4] = float(zc.get("type", 0)) / 5.0
                         if isinstance(zc.get("rarity"), int):
                             card_feats[cursor, 5] = float(zc.get("rarity", 0)) / 6.0
+                        card_mask[cursor] = True
+                        cursor += 1
+                if self.encode_active_powers:
+                    for ap in battle.get("active_powers", []) or []:
+                        if cursor >= max_cards:
+                            break
+                        cid = int(ap.get("id", 0))
+                        amt = float(ap.get("amount", 0))
+                        if cid <= 0 or cid >= CARD_VOCAB_SIZE or amt <= 0.0:
+                            continue
+                        card_ids[cursor] = cid
+                        card_zones[cursor] = 1  # 戦闘中の設置済み永続パワー (ACTIVE_POWER)
+                        card_feats[cursor, 0] = 1.0
+                        card_feats[cursor, 1] = np.clip(amt / 5.0, 0.0, 3.0)
+                        card_feats[cursor, 4] = 2.0 / 5.0  # CardType::POWER = 2
+                        card_feats[cursor, 5] = 0.5
                         card_mask[cursor] = True
                         cursor += 1
             else:

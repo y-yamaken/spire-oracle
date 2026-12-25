@@ -110,19 +110,153 @@ def blend_macro_scores(
     return out
 
 
-def _load_models_from_spec(
+def score_combat_horizon_leaves(
+    base_state: dict[str, Any],
+    candidates: list[Any] | tuple[Any, ...],
+    evaluator: Any,
+    nn_battle_bonus: float,
+    top_k: int = 4,
+) -> dict[int, tuple[float, OraclePrediction]]:
+    """C++ 戦闘探索の決定化ホライゾン到達葉ノード群（ターン開始境界または決着盤面）を NN で一括評価する。
+
+    - 真の未公開山札乱数を一切参照せず、C++ 探索が展開済みの共通決定化ワールド葉ノード (最大3ワールド) の期待値を算出する。
+    - 1位候補が今ターン確定リーサル (lethal_rate >= 0.99) の場合は確定リーサル候補間のみを比較し、リーサル逃しを厳密防止する。
+    - 返り値は `candidates` 配列のインデックス `i` をキーとし、`(非負相対ボーナス点数, 平均OraclePrediction)` を返す。
+    """
+    if evaluator is None or nn_battle_bonus <= 0.0 or len(candidates) < 2:
+        return {}
+
+    top_c = candidates[0]
+    top_sc = float(top_c.mean_score)
+    if top_sc <= -5000.0:
+        return {}
+    top_lethal = float(getattr(top_c, "lethal_rate", 0.0)) >= 0.99
+    top_dmg = float(getattr(top_c, "expected_damage", 0.0))
+
+    battle_info = base_state.get("battle") if isinstance(base_state.get("battle"), dict) else {}
+    is_high_stakes = bool(
+        battle_info.get("is_elite")
+        or battle_info.get("is_boss")
+        or battle_info.get("is_heart")
+    )
+    wide_margin = min(38.0, max(18.0, nn_battle_bonus * 0.75))
+    has_potion_branch = any(
+        str(getattr(c, "kind", "")) == "POTION"
+        for c in candidates[: max(2, top_k)]
+        if (top_sc - float(c.mean_score)) <= wide_margin
+    )
+    # エリート・ボス・心臓・ポーション分岐ではやや広めの接戦幅、通常戦では同点・極僅差タイブレークのみ対象とする
+    margin = wide_margin if (is_high_stakes or has_potion_branch) else min(22.0, max(10.0, nn_battle_bonus * 0.50))
+
+    selected: list[tuple[int, list[dict[str, Any]]]] = []
+    for idx_c, c in enumerate(candidates[: max(2, top_k)]):
+        sc = float(c.mean_score)
+        if sc <= -5000.0 or (top_sc - sc) > margin:
+            continue
+        if top_lethal and float(getattr(c, "lethal_rate", 0.0)) < 0.99:
+            continue
+        c_dmg = float(getattr(c, "expected_damage", 0.0))
+        if top_dmg <= 1.0 and str(getattr(top_c, "kind", "")) != "POTION" and (c_dmg - top_dmg) >= 6.0:
+            continue
+        if not hasattr(c, "get_leaf_states"):
+            continue
+        raw_leaves = c.get_leaf_states()
+        if not raw_leaves:
+            continue
+        leaf_dicts: list[dict[str, Any]] = []
+        for lf in raw_leaves:
+            sim_s = dict(base_state)
+            sim_s["cur_hp"] = int(lf["cur_hp"])
+            sim_s["max_hp"] = max(1, int(lf["max_hp"]))
+            sim_s["outcome"] = str(lf["outcome"])
+            in_b = bool(lf["in_battle"])
+            sim_s["in_battle"] = in_b
+            sim_s["screen_state"] = "BATTLE" if in_b else "REWARDS"
+            if "potions" in lf:
+                sim_s["potions"] = list(lf["potions"])
+            if "potion_capacity" in lf:
+                sim_s["potion_capacity"] = int(lf["potion_capacity"])
+            if in_b and isinstance(lf.get("battle"), dict):
+                sim_s["battle"] = lf["battle"]
+            else:
+                sim_s.pop("battle", None)
+            leaf_dicts.append(sim_s)
+        selected.append((idx_c, leaf_dicts))
+
+    if len(selected) < 2:
+        return {}
+
+    flat_states: list[dict[str, Any]] = [base_state]
+    slices: list[tuple[int, int, int, list[dict[str, Any]]]] = []
+    for idx_c, lfs in selected:
+        st_i = len(flat_states)
+        flat_states.extend(lfs)
+        slices.append((idx_c, st_i, len(flat_states), lfs))
+
+    preds = evaluator.evaluate_states(flat_states)
+    base_pred = preds[0]
+    p0 = max(0.0, min(1.0, float(base_pred.win_prob)))
+    alpha = max(0.20, min(1.0, 4.0 * p0 * (1.0 - p0)))
+
+    raw_vals: list[tuple[int, float, OraclePrediction]] = []
+    for idx_c, st_i, ed_i, lfs in slices:
+        sub_preds = preds[st_i:ed_i]
+        v_acc = 0.0
+        w_acc = 0.0
+        f_acc = 0.0
+        hp_acc = 0.0
+        k_cnt = max(1, len(sub_preds))
+        for lf, p in zip(lfs, sub_preds):
+            out_str = str(lf.get("outcome", "")).upper()
+            cur_hp = float(lf.get("cur_hp", 0))
+            max_hp = max(1.0, float(lf.get("max_hp", 80)))
+            if "LOSS" in out_str or cur_hp <= 0.0:
+                hp_r = 0.0
+                v_w = 0.0
+            else:
+                in_b = bool(lf.get("in_battle", True))
+                hp_r = max(0.0, min(1.0, p.battle_hp_ratio)) if in_b else max(0.0, min(1.0, cur_hp / max_hp))
+                win_adj = max(0.0, min(1.0, p0 + (p.win_prob - p0) / alpha))
+                fl_r = max(0.0, min(1.0, p.expected_floor / 56.0))
+                # 短期残HPは C++ 先読みが既に計上しているため、ラン長期クリア価値 (win_adj, fl_r) を主軸に評価する
+                v_w = (0.20 * hp_r) + (0.55 * win_adj) + (0.25 * fl_r)
+            v_acc += v_w
+            w_acc += p.win_prob
+            f_acc += p.expected_floor
+            hp_acc += hp_r
+        avg_v = v_acc / k_cnt
+        avg_pred = OraclePrediction(
+            win_prob=w_acc / k_cnt,
+            expected_floor=f_acc / k_cnt,
+            battle_hp_ratio=hp_acc / k_cnt,
+        )
+        raw_vals.append((idx_c, avg_v, avg_pred))
+
+    v_min = min(v for _, v, _ in raw_vals)
+    return {
+        idx_c: ((avg_v - v_min) * nn_battle_bonus, avg_pred)
+        for idx_c, avg_v, avg_pred in raw_vals
+    }
+
+
+def _load_models_and_meta_from_spec(
     checkpoint_path: str | Path,
     device: str | torch.device,
-) -> tuple[list[SpireOracleNet], list[float]]:
-    """単一チェックポイント、カンマ区切り複数パス、または JSON アンサンブル定義からモデル群と重みを復元する。"""
+) -> tuple[list[SpireOracleNet], list[float], tuple[float, ...] | None, str]:
+    """単一チェックポイント、カンマ区切り複数パス、または JSON アンサンブル定義からモデル群・重み・戦闘評価重み・集約方式を復元する。"""
     spec_str = str(checkpoint_path).strip()
     entries: list[tuple[Path, float]] = []
+    manifest_combat_weights: tuple[float, ...] | None = None
+    manifest_pool_mode: str | None = None
 
     if ";" in spec_str or ("," in spec_str and not Path(spec_str).exists()):
         sep = ";" if ";" in spec_str else ","
         for part in spec_str.split(sep):
             item = part.strip()
             if not item:
+                continue
+            if item.lower().startswith("pool="):
+                manifest_pool_mode = item.split("=", 1)[1].strip().lower()
                 continue
             if "@" in item:
                 p_s, w_s = item.rsplit("@", 1)
@@ -134,6 +268,10 @@ def _load_models_from_spec(
 
         manifest = json.loads(Path(spec_str).read_text(encoding="utf-8"))
         base_dir = Path(spec_str).parent
+        if isinstance(manifest.get("pool_mode"), str) and manifest["pool_mode"]:
+            manifest_pool_mode = manifest["pool_mode"].strip().lower()
+        if isinstance(manifest.get("combat_eval_weights"), list) and manifest["combat_eval_weights"]:
+            manifest_combat_weights = tuple(float(x) for x in manifest["combat_eval_weights"])
         for row in manifest.get("models", []):
             p = Path(row["path"])
             if not p.is_absolute() and not p.exists():
@@ -144,8 +282,26 @@ def _load_models_from_spec(
 
     models: list[SpireOracleNet] = []
     weights: list[float] = []
+    loaded_combat_weights: tuple[float, ...] | None = manifest_combat_weights
+    loaded_pool_mode: str = manifest_pool_mode or "linear"
     for path_i, w_i in entries:
         ckpt = torch.load(path_i, map_location=device, weights_only=False)
+        if (
+            manifest_pool_mode is None
+            and len(entries) == 1
+            and isinstance(ckpt, dict)
+            and isinstance(ckpt.get("pool_mode"), str)
+            and ckpt["pool_mode"]
+        ):
+            loaded_pool_mode = ckpt["pool_mode"].strip().lower()
+        if (
+            loaded_combat_weights is None
+            and len(entries) == 1
+            and isinstance(ckpt, dict)
+            and isinstance(ckpt.get("combat_eval_weights"), (list, tuple))
+            and ckpt["combat_eval_weights"]
+        ):
+            loaded_combat_weights = tuple(float(x) for x in ckpt["combat_eval_weights"])
         if isinstance(ckpt, dict) and isinstance(ckpt.get("ensemble_members"), list) and ckpt["ensemble_members"]:
             for mem in ckpt["ensemble_members"]:
                 m_cfg = OracleModelConfig.from_dict(mem.get("model_config", {}))
@@ -164,6 +320,16 @@ def _load_models_from_spec(
 
     total_w = sum(weights)
     norm_w = [w / total_w for w in weights]
+    if loaded_pool_mode not in ("linear", "logit"):
+        loaded_pool_mode = "linear"
+    return models, norm_w, loaded_combat_weights, loaded_pool_mode
+
+
+def _load_models_from_spec(
+    checkpoint_path: str | Path,
+    device: str | torch.device,
+) -> tuple[list[SpireOracleNet], list[float]]:
+    models, norm_w, _, _ = _load_models_and_meta_from_spec(checkpoint_path, device)
     return models, norm_w
 
 
@@ -176,6 +342,8 @@ class OracleEvaluator:
         device: str = "cpu",
         extra_models: list[SpireOracleNet] | None = None,
         weights: list[float] | None = None,
+        combat_eval_weights: tuple[float, ...] | list[float] | None = None,
+        pool_mode: str = "linear",
     ) -> None:
         self.device = torch.device(device)
         all_models = [model] + list(extra_models or [])
@@ -186,6 +354,10 @@ class OracleEvaluator:
             self.weights = [w / tw for w in weights]
         else:
             self.weights = [1.0 / len(self.models)] * len(self.models)
+        self.combat_eval_weights: tuple[float, ...] | None = (
+            tuple(float(x) for x in combat_eval_weights) if combat_eval_weights else None
+        )
+        self.pool_mode = pool_mode if pool_mode in ("linear", "logit") else "linear"
         self.encoder = StateEncoder(version=self.model.config.arch_version)
 
     @classmethod
@@ -195,12 +367,19 @@ class OracleEvaluator:
         device: str = "cpu",
     ) -> OracleEvaluator:
         """保存済みチェックポイント（単一・カンマ区切り・JSONアンサンブル対応）から評価器を復元する。"""
-        models, norm_w = _load_models_from_spec(checkpoint_path, device)
-        return cls(model=models[0], device=device, extra_models=models[1:], weights=norm_w)
+        models, norm_w, c_weights, pool_m = _load_models_and_meta_from_spec(checkpoint_path, device)
+        return cls(
+            model=models[0],
+            device=device,
+            extra_models=models[1:],
+            weights=norm_w,
+            combat_eval_weights=c_weights,
+            pool_mode=pool_m,
+        )
 
     @torch.inference_mode()
     def evaluate_encoded(self, encoded: list[EncodedState]) -> list[OraclePrediction]:
-        """エンコード済み状態リストを一括推論し、各状態の予測価値（アンサンブル時は重み付き期待値）を返す。"""
+        """エンコード済み状態リストを一括推論し、各状態の予測価値（アンサンブル時は重み付き期待値または対数オッズ平均）を返す。"""
         if not encoded:
             return []
         batch_np = self.encoder.collate(encoded)
@@ -210,14 +389,22 @@ class OracleEvaluator:
         }
         n = len(encoded)
         win_acc = np.zeros(n, dtype=np.float64)
+        logit_acc = np.zeros(n, dtype=np.float64)
         fl_acc = np.zeros(n, dtype=np.float64)
         bhp_acc = np.zeros(n, dtype=np.float64)
+        use_logit_pool = (self.pool_mode == "logit") and (len(self.models) > 1)
 
         for m, w in zip(self.models, self.weights):
             out = m(**batch_t)
-            win_acc += out["win_prob"].detach().cpu().numpy() * w
+            if use_logit_pool:
+                logit_acc += out["win_logit"].detach().cpu().numpy() * w
+            else:
+                win_acc += out["win_prob"].detach().cpu().numpy() * w
             fl_acc += (out["floor_progress"].detach().cpu().numpy() * 56.0) * w
             bhp_acc += out["battle_hp_ratio"].detach().cpu().numpy() * w
+
+        if use_logit_pool:
+            win_acc = 1.0 / (1.0 + np.exp(-np.clip(logit_acc, -30.0, 30.0)))
 
         return [
             OraclePrediction(
@@ -257,6 +444,8 @@ class BatchedOracleEvaluator:
         max_wait_ms: float = 2.5,
         extra_models: list[SpireOracleNet] | None = None,
         weights: list[float] | None = None,
+        combat_eval_weights: tuple[float, ...] | list[float] | None = None,
+        pool_mode: str = "linear",
     ) -> None:
         self.device = torch.device(device)
         all_models = [model] + list(extra_models or [])
@@ -267,6 +456,10 @@ class BatchedOracleEvaluator:
             self.weights = [w / tw for w in weights]
         else:
             self.weights = [1.0 / len(self.models)] * len(self.models)
+        self.combat_eval_weights: tuple[float, ...] | None = (
+            tuple(float(x) for x in combat_eval_weights) if combat_eval_weights else None
+        )
+        self.pool_mode = pool_mode if pool_mode in ("linear", "logit") else "linear"
         self.encoder = StateEncoder(version=self.model.config.arch_version)
         self.max_batch_size = max(1, int(max_batch_size))
         self.max_wait_sec = max(0.0002, float(max_wait_ms) / 1000.0)
@@ -298,7 +491,7 @@ class BatchedOracleEvaluator:
         max_batch_size: int = 256,
         max_wait_ms: float = 2.5,
     ) -> BatchedOracleEvaluator:
-        models, norm_w = _load_models_from_spec(checkpoint_path, device)
+        models, norm_w, c_weights, pool_m = _load_models_and_meta_from_spec(checkpoint_path, device)
         return cls(
             model=models[0],
             device=device,
@@ -306,6 +499,8 @@ class BatchedOracleEvaluator:
             max_wait_ms=max_wait_ms,
             extra_models=models[1:],
             weights=norm_w,
+            combat_eval_weights=c_weights,
+            pool_mode=pool_m,
         )
 
     def evaluate_encoded(self, encoded: list[EncodedState]) -> list[OraclePrediction]:
@@ -387,14 +582,21 @@ class BatchedOracleEvaluator:
                 for k, v in batch_np.items()
             }
             win_probs = np.zeros(total_n, dtype=np.float64)
+            logit_acc = np.zeros(total_n, dtype=np.float64)
             floors = np.zeros(total_n, dtype=np.float64)
             battle_hps = np.zeros(total_n, dtype=np.float64)
+            use_logit_pool = (self.pool_mode == "logit") and (len(self.models) > 1)
             with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=self.amp_dtype):
                 for m, w in zip(self.models, self.weights):
                     out = m(**batch_t)
-                    win_probs += out["win_prob"].float().detach().cpu().numpy() * w
+                    if use_logit_pool:
+                        logit_acc += out["win_logit"].float().detach().cpu().numpy() * w
+                    else:
+                        win_probs += out["win_prob"].float().detach().cpu().numpy() * w
                     floors += (out["floor_progress"].float().detach().cpu().numpy() * 56.0) * w
                     battle_hps += out["battle_hp_ratio"].float().detach().cpu().numpy() * w
+            if use_logit_pool:
+                win_probs = 1.0 / (1.0 + np.exp(-np.clip(logit_acc, -30.0, 30.0)))
 
             self.total_batches += 1
             self.total_states += total_n
@@ -439,13 +641,17 @@ def save_ensemble_bundle(
     checkpoint_spec: str | Path,
     out_path: str | Path,
     metrics: dict[str, Any] | None = None,
+    combat_eval_weights: list[float] | tuple[float, ...] | None = None,
+    pool_mode: str | None = None,
 ) -> Path:
-    """アンサンブル仕様（複数チェックポイントと重み）を単一の自己完結型 .pt ファイルへバンドル保存する。
+    """アンサンブル仕様（複数チェックポイントと重み、および学習済み戦闘評価重み・集約方式）を単一の自己完結型 .pt ファイルへバンドル保存する。
 
     トップレベルには最大重みメンバーの model_config / model_state_dict も保持するため、
     単一チェックポイント形式を前提とする既存コードとも後方互換を保つ。
     """
-    models, weights = _load_models_from_spec(checkpoint_spec, device="cpu")
+    models, weights, existing_cw, existing_pm = _load_models_and_meta_from_spec(checkpoint_spec, device="cpu")
+    final_cw = list(combat_eval_weights) if combat_eval_weights else (list(existing_cw) if existing_cw else None)
+    final_pm = pool_mode if pool_mode in ("linear", "logit") else existing_pm
     members = [
         {
             "weight": float(w),
@@ -457,16 +663,17 @@ def save_ensemble_bundle(
     primary_idx = max(range(len(weights)), key=lambda i: weights[i])
     dst = Path(out_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "epoch": 0,
-            "is_ensemble": True,
-            "num_members": len(members),
-            "model_config": members[primary_idx]["model_config"],
-            "model_state_dict": members[primary_idx]["model_state_dict"],
-            "ensemble_members": members,
-            "metrics": metrics or {},
-        },
-        dst,
-    )
+    payload: dict[str, Any] = {
+        "epoch": 0,
+        "is_ensemble": True,
+        "num_members": len(members),
+        "pool_mode": final_pm,
+        "model_config": members[primary_idx]["model_config"],
+        "model_state_dict": members[primary_idx]["model_state_dict"],
+        "ensemble_members": members,
+        "metrics": metrics or {},
+    }
+    if final_cw is not None:
+        payload["combat_eval_weights"] = [float(x) for x in final_cw]
+    torch.save(payload, dst)
     return dst

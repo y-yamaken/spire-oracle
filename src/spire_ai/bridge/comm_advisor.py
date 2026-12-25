@@ -24,7 +24,7 @@ from spire_ai.bridge.comm_parser import (
 )
 from spire_ai.env import LegalAction
 from spire_ai.macro import CARD_BASE_SCORE, UPGRADE_PRIORITY, MacroStrategy, score_card_for_deck
-from spire_ai.nn.inference import OracleEvaluator, OraclePrediction
+from spire_ai.nn.inference import OracleEvaluator, OraclePrediction, score_combat_horizon_leaves
 
 logger = logging.getLogger("spire_oracle.comm")
 
@@ -698,6 +698,7 @@ class CommAdvisor:
         self._search_step_counter += 1
 
         try:
+            cw = getattr(self.evaluator, "combat_eval_weights", None) if self.evaluator is not None else None
             res = spire_core.search_battle_snapshot(
                 snapshot=snapshot,
                 determinizations=det,
@@ -706,6 +707,7 @@ class CommAdvisor:
                 inter_turn_beam=4,
                 max_actions_per_turn=14,
                 rng_seed=(42 + self._search_step_counter * 7919) & 0xFFFFFFFFFFFFFFFF,
+                eval_weights=list(cw) if cw else [],
             )
         except Exception as exc:
             self.last_fallback_reason = str(exc)
@@ -745,44 +747,27 @@ class CommAdvisor:
         if not matched:
             return None
 
-        # 上位 K 候補（1位とスコア差 120 以内の接戦手）を SpireOracleNet でバッチ再評価（Neural Reranking）
-        nn_preds: dict[int, tuple[OraclePrediction, dict[str, Any]]] = {}
+        # 上位 K 候補の決定化ホライゾン到達葉ノード群を SpireOracleNet で一括再評価（Sim-to-Real 完全一致）
+        leaf_bonuses: dict[int, tuple[float, OraclePrediction]] = {}
         if self.evaluator is not None and self.nn_battle_bonus > 0.0 and len(matched) >= 2:
-            top_score = float(matched[0][0].mean_score)
-            margin = max(120.0, self.nn_battle_bonus * 1.5)
-            rerank_items: list[tuple[int, int]] = []  # (matched_idx, bits)
-            for idx_m, (c, _) in enumerate(matched[: self.nn_battle_top_k]):
-                if top_score - float(c.mean_score) <= margin:
-                    rerank_items.append((idx_m, int(c.bits)))
-            if len(rerank_items) >= 2 and hasattr(spire_core, "simulate_battle_snapshot_afterstates"):
-                try:
-                    raw_afters = spire_core.simulate_battle_snapshot_afterstates(
-                        snapshot=snapshot,
-                        action_bits_list=[bits for _, bits in rerank_items],
-                    )
-                    after_states: list[dict[str, Any]] = []
-                    for aft in raw_afters:
-                        sim_s = dict(state)
-                        sim_s["cur_hp"] = int(aft["cur_hp"])
-                        sim_s["max_hp"] = max(1, int(aft["max_hp"]))
-                        sim_s["outcome"] = str(aft["outcome"])
-                        sim_s["in_battle"] = (aft["outcome"] == "UNDECIDED")
-                        sim_s["battle"] = dict(aft["battle"])
-                        after_states.append(sim_s)
-                    preds = self.evaluator.evaluate_states(after_states)
-                    for (idx_m, _), p, sim_s in zip(rerank_items, preds, after_states):
-                        nn_preds[idx_m] = (p, sim_s)
-                except Exception as exc:
-                    logger.debug("実機戦闘 NN 再ランキングをスキップ: %s", exc)
+            try:
+                leaf_bonuses = score_combat_horizon_leaves(
+                    base_state=state,
+                    candidates=[c for c, _ in matched],
+                    evaluator=self.evaluator,
+                    nn_battle_bonus=self.nn_battle_bonus,
+                    top_k=self.nn_battle_top_k,
+                )
+            except Exception as exc:
+                logger.debug("実機戦闘ホライゾン葉 NN 再ランキングをスキップ: %s", exc)
 
         ranked_rows: list[tuple[float, Any, CommAction, OraclePrediction | None]] = []
         for idx_m, (c, act) in enumerate(matched):
-            item = nn_preds.get(idx_m)
+            item = leaf_bonuses.get(idx_m)
             p: OraclePrediction | None = None
             nn_val = 0.0
             if item is not None:
-                p, sim_s = item
-                nn_val = p.battle_value_for_afterstate(sim_s) * self.nn_battle_bonus
+                nn_val, p = item
             ranked_rows.append((float(c.mean_score) + nn_val, c, act, p))
         ranked_rows.sort(key=lambda row: row[0], reverse=True)
 

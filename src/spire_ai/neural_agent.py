@@ -13,7 +13,12 @@ from typing import Any
 from spire_ai.afterstate import build_sim_macro_afterstate
 from spire_ai.agent import AgentConfig, DecisionRecord, HybridSpireAgent, RunSummary
 from spire_ai.env import CombatSearchOutput, SpireEnvironment
-from spire_ai.nn.inference import OracleEvaluator, OraclePrediction, blend_macro_scores
+from spire_ai.nn.inference import (
+    OracleEvaluator,
+    OraclePrediction,
+    blend_macro_scores,
+    score_combat_horizon_leaves,
+)
 
 
 @dataclass(frozen=True)
@@ -23,13 +28,14 @@ class OracleHybridConfig(AgentConfig):
     nn_macro_weight: float = 0.58   # ソフトスパン正規化時のマクロ判断 NN Afterstate 重み (0.0..1.0)
     nn_direct_macro_weight: float = 0.80  # 非飽和領域 (α=4p(1-p)≈1) での直接価値ブレンド重み
     nn_map_weight: float = 0.22     # マップルート選択における NN Afterstate 重み (0.0..1.0)
-    nn_battle_bonus: float = 0.0    # 戦闘接戦 Top-K 候補の NN Afterstate 盤面評価ブレンド係数
+    nn_battle_bonus: float = 0.0    # 戦闘接戦 Top-K 候補の決定化ホライゾン葉 NN 長期価値タイブレーク係数
     nn_battle_top_k: int = 4        # 戦闘で NN 再評価を行う上位候補数
     nn_blend_tau: float = 3.5       # NN Afterstate 差分のソフトスパン正規化基準幅
     heur_blend_tau: float = 25.0    # ヒューリスティック差分のソフトスパン正規化基準幅
     variance_adaptive_blend: bool = True  # ベルヌーイ分散 α=4p(1-p) によるシグモイド飽和自動補正ブレンド
     use_logit_value: bool = False   # 対数オッズ価値スケーリング（オプション）
     legacy_minmax_blend: bool = False  # 旧式の非対称 Min-Max ブレンド互換フラグ（アブレーション検証用）
+    combat_eval_weights: tuple[float, ...] | None = None  # 学習済み C++ 戦闘評価重みベクトル (16次元, None時はevaluatorまたはデフォルト値)
 
 
 class OracleHybridAgent(HybridSpireAgent):
@@ -77,6 +83,10 @@ class OracleHybridAgent(HybridSpireAgent):
         det = self.oracle_config.boss_determinizations if is_boss else (e_det if is_elite else self.oracle_config.determinizations)
         look = self.oracle_config.boss_lookahead_turns if is_boss else (e_look if is_elite else self.oracle_config.lookahead_turns)
 
+        cw = self.oracle_config.combat_eval_weights
+        if cw is None:
+            cw = getattr(self.evaluator, "combat_eval_weights", None)
+
         search_out: CombatSearchOutput = env.search_battle(
             determinizations=det,
             lookahead_turns=look,
@@ -84,37 +94,25 @@ class OracleHybridAgent(HybridSpireAgent):
             inter_turn_beam=self.oracle_config.inter_turn_beam,
             max_actions_per_turn=self.oracle_config.max_actions_per_turn,
             rng_seed=step_seed,
+            eval_weights=list(cw) if cw else None,
         )
 
-        # 接戦の上位 K 候補の 1 手後盤面（Afterstate）を NN で一括評価（Neural Reranking）
-        nn_preds: dict[int, tuple[OraclePrediction, dict[str, Any]]] = {}
-        if len(search_out.candidates) >= 2 and self.oracle_config.nn_battle_bonus > 0.0:
-            top_sc = search_out.candidates[0].mean_score
-            margin = max(80.0, self.oracle_config.nn_battle_bonus * 1.5)
-            cand_slice = [
-                c for c in search_out.candidates[: self.oracle_config.nn_battle_top_k]
-                if (top_sc - c.mean_score) <= margin
-            ]
-            if len(cand_slice) >= 2:
-                after_states: list[dict[str, Any]] = []
-                for c in cand_slice:
-                    sim = env.clone()
-                    sim.step(c.action_index)
-                    aft_s = sim.get_state()
-                    aft_s["outcome"] = sim.outcome
-                    after_states.append(aft_s)
-                preds = self.evaluator.evaluate_states(after_states)
-                for c, p, aft_s in zip(cand_slice, preds, after_states):
-                    nn_preds[c.action_index] = (p, aft_s)
+        # 接戦の上位 K 候補の決定化ホライゾン到達葉ノード群（乱数リークなし）を NN で一括再評価
+        leaf_bonuses = score_combat_horizon_leaves(
+            base_state=state,
+            candidates=search_out.candidates,
+            evaluator=self.evaluator,
+            nn_battle_bonus=self.oracle_config.nn_battle_bonus,
+            top_k=self.oracle_config.nn_battle_top_k,
+        )
 
         ranked = []
-        for c in search_out.candidates:
-            item = nn_preds.get(c.action_index)
+        for idx_c, c in enumerate(search_out.candidates):
+            item = leaf_bonuses.get(idx_c)
             p: OraclePrediction | None = None
             nn_val = 0.0
             if item is not None:
-                p, aft_s = item
-                nn_val = p.battle_value_for_afterstate(aft_s) * self.oracle_config.nn_battle_bonus
+                nn_val, p = item
             ranked.append((c.mean_score + nn_val, c, p))
 
         ranked.sort(key=lambda item: item[0], reverse=True)

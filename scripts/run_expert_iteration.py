@@ -159,6 +159,7 @@ def main() -> None:
     parser.add_argument("--max-rollouts", type=int, default=10, help="1ランあたりの最大ロールアウト回数")
     parser.add_argument("--td-lambda", type=float, default=1.0, help="フロア境界 TD(λ) 係数（1.0で不偏終端MC）")
     parser.add_argument("--ranking-weight", type=float, default=0.40, help="同条件ペアワイズ順位損失の重み")
+    parser.add_argument("--distill-weight", type=float, default=0.0, help="教師アンサンブルによるソフトターゲット知識蒸留の混合重み (0.0..1.0)")
     parser.add_argument("--max-buffer-samples", type=int, default=160_000, help="直近On-Policyシャードの最大サンプル数")
     parser.add_argument("--max-elite-samples", type=int, default=120_000, help="永続保持するエリートプールの最大サンプル数")
     parser.add_argument("--min-win-ratio", type=float, default=0.36, help="エリート勝利補完で維持する目標最小サンプル勝率（0で従来互換）")
@@ -175,7 +176,8 @@ def main() -> None:
     parser.add_argument("--no-gpu-guard", action="store_true", help="クラウド GPU 用に負荷制限を無効化")
     parser.add_argument("--work-dir", type=str, default="runs/rl", help="リプレイバッファ・履歴保存先")
     parser.add_argument("--best-ckpt", type=str, default="checkpoints/oracle_best.pt", help="最良モデル保存先")
-    parser.add_argument("--init-ckpt", type=str, default="checkpoints/oracle_v1.pt", help="初期モデルパス")
+    parser.add_argument("--init-ckpt", type=str, default="checkpoints/oracle_v1.pt", help="初期モデルパス（Warm Start重み引き継ぎ元）")
+    parser.add_argument("--teacher-ckpt", type=str, default="", help="自己対戦軌跡生成用の教師モデル/アンサンブルパス（省略時は init-ckpt）")
     parser.add_argument("--init-npz", type=str, default="runs/datasets/bootstrap_v1.npz", help="初期データ取り込みパス")
     parser.add_argument("--no-warm-start", action="store_true", help="Primacy Bias防止のため毎世代クリーン初期化から学習する")
     parser.add_argument("--fresh", action="store_true", help="旧データ・旧モデルを引き継がず最新版探索でゼロから開始")
@@ -204,8 +206,9 @@ def main() -> None:
     best_arena_score = -1.0
     teacher_arena_score = -1.0
     init_spec_str = str(args.init_ckpt).strip()
-    has_init_spec = bool(init_spec_str) and (
-        ";" in init_spec_str or "," in init_spec_str or Path(init_spec_str).exists()
+    teacher_spec_str = str(args.teacher_ckpt).strip() or init_spec_str
+    has_teacher_spec = bool(teacher_spec_str) and (
+        ";" in teacher_spec_str or "," in teacher_spec_str or Path(teacher_spec_str).exists()
     )
 
     # 固定検証シード（自己対戦シード帯 10000+ とは完全分離）
@@ -236,20 +239,19 @@ def main() -> None:
             shutil.copy2(args.init_ckpt, best_ckpt)
             print(f"[Init] 初期ベストモデルを配置しました: {args.init_ckpt} -> {best_ckpt}")
         elif not best_ckpt.exists() and Path(args.init_ckpt).is_file() and not str(args.init_ckpt).lower().endswith(".json") and args.large_model:
-            # Large モデル指定時も初期モデルが既に同じ Large 構成なら引き継ぎ、旧 128d なら自己対戦教師用のみに使う
+            # Large モデル指定時も初期モデルが既に単体の Large 構成なら引き継ぎ、旧 128d やアンサンブルなら自己対戦教師用のみに使う
             ic = torch.load(Path(args.init_ckpt), map_location="cpu", weights_only=False)
-            if int(ic.get("model_config", {}).get("d_model", 128)) == 192:
+            if int(ic.get("model_config", {}).get("d_model", 128)) == 192 and not ic.get("is_ensemble"):
                 shutil.copy2(args.init_ckpt, best_ckpt)
                 print(f"[Init] 初期Largeモデルを配置しました: {args.init_ckpt} -> {best_ckpt}")
 
         # 世代 0（ベースライン／教師モデル）のアリーナ基準値を記録（全世代と同一評価条件で公平比較）
         arena_eval_nn_weight = args.max_nn_weight if args.anneal_nn_weight else args.nn_weight
         arena_eval_map_weight = args.max_map_weight if args.anneal_map_weight else args.nn_map_weight
-        gen0_eval_target: Path | str | None = best_ckpt if best_ckpt.exists() else (init_spec_str if has_init_spec else None)
-        if gen0_eval_target is not None and not history:
-            print("=== Gen 0（初期／教師モデル）アリーナ基準計測 ===")
-            base_arena = evaluate_arena(
-                checkpoint_path=Path(gen0_eval_target),
+        if best_ckpt.exists() and not history:
+            print("=== Gen 0（初期候補モデル）アリーナ基準計測 ===")
+            cand0_arena = evaluate_arena(
+                checkpoint_path=best_ckpt,
                 a0_seeds=a0_val_seeds,
                 a20_seeds=a20_val_seeds,
                 workers=args.workers,
@@ -260,9 +262,67 @@ def main() -> None:
                 nn_map_weight=arena_eval_map_weight,
                 nn_battle_bonus=args.nn_battle_bonus,
             )
-            teacher_arena_score = float(base_arena["score"])
-            if best_ckpt.exists():
-                best_arena_score = teacher_arena_score
+            best_arena_score = float(cand0_arena["score"])
+            print(
+                f"  [Gen 0 Candidate] A0={cand0_arena['a0_wins']}/{cand0_arena['a0_runs']} "
+                f"(avg F{cand0_arena['a0_avg_floor']}) | "
+                f"A20H={cand0_arena['a20_wins']}/{cand0_arena['a20_runs']} "
+                f"(avg F{cand0_arena['a20_avg_floor']}, max F{cand0_arena['a20_max_floor']}) | "
+                f"score={cand0_arena['score']:.2f}"
+            )
+            is_distinct_teacher = has_teacher_spec and (
+                ";" in teacher_spec_str
+                or "," in teacher_spec_str
+                or (
+                    Path(teacher_spec_str).resolve() != best_ckpt.resolve()
+                    and (not Path(init_spec_str).exists() or Path(teacher_spec_str).resolve() != Path(init_spec_str).resolve())
+                )
+            )
+            if is_distinct_teacher:
+                print("=== Gen 0（教師アンサンブル）アリーナ基準計測 ===")
+                t_arena = evaluate_arena(
+                    checkpoint_path=Path(teacher_spec_str),
+                    a0_seeds=a0_val_seeds,
+                    a20_seeds=a20_val_seeds,
+                    workers=args.workers,
+                    nn_weight=arena_eval_nn_weight,
+                    det=args.det,
+                    lookahead=1,
+                    eval_device=args.eval_device,
+                    nn_map_weight=arena_eval_map_weight,
+                    nn_battle_bonus=args.nn_battle_bonus,
+                )
+                teacher_arena_score = float(t_arena["score"])
+                print(f"  [Gen 0 Teacher] score={teacher_arena_score:.2f}")
+            else:
+                teacher_arena_score = best_arena_score
+            base_arena = cand0_arena
+        else:
+            gen0_eval_target: Path | str | None = teacher_spec_str if has_teacher_spec else None
+            base_arena = None
+            if gen0_eval_target is not None and not history:
+                print("=== Gen 0（初期／教師モデル）アリーナ基準計測 ===")
+                base_arena = evaluate_arena(
+                    checkpoint_path=Path(gen0_eval_target),
+                    a0_seeds=a0_val_seeds,
+                    a20_seeds=a20_val_seeds,
+                    workers=args.workers,
+                    nn_weight=arena_eval_nn_weight,
+                    det=args.det,
+                    lookahead=1,
+                    eval_device=args.eval_device,
+                    nn_map_weight=arena_eval_map_weight,
+                    nn_battle_bonus=args.nn_battle_bonus,
+                )
+                teacher_arena_score = float(base_arena["score"])
+                print(
+                    f"  [Gen 0 Baseline] A0={base_arena['a0_wins']}/{base_arena['a0_runs']} "
+                    f"(avg F{base_arena['a0_avg_floor']}) | "
+                    f"A20H={base_arena['a20_wins']}/{base_arena['a20_runs']} "
+                    f"(avg F{base_arena['a20_avg_floor']}, max F{base_arena['a20_max_floor']}) | "
+                    f"score={base_arena['score']:.2f}"
+                )
+        if base_arena is not None and not history:
             _, buf_info = buffer.load_merged() if buffer.list_shards() else ({}, {"total_samples": 0, "unique_runs": 0})
             history.append(
                 {
@@ -275,13 +335,6 @@ def main() -> None:
             )
             history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
             export_training_dashboard(history, dashboard_path)
-            print(
-                f"  [Gen 0 Baseline] A0={base_arena['a0_wins']}/{base_arena['a0_runs']} "
-                f"(avg F{base_arena['a0_avg_floor']}) | "
-                f"A20H={base_arena['a20_wins']}/{base_arena['a20_runs']} "
-                f"(avg F{base_arena['a20_avg_floor']}, max F{base_arena['a20_max_floor']}) | "
-                f"score={base_arena['score']:.2f}"
-            )
 
     arena_eval_nn_weight = args.max_nn_weight if args.anneal_nn_weight else args.nn_weight
     arena_eval_map_weight = args.max_map_weight if args.anneal_map_weight else args.nn_map_weight
@@ -312,11 +365,11 @@ def main() -> None:
         )
 
         # 1. 自己対戦データ生成: 新アーキテクチャ候補 (best_ckpt) が初期教師水準 (teacher_arena_score - 1.5) に達するまでは
-        #    初期教師 (init_ckpt / アンサンブル) で高品質軌跡を生成し、到達後は best_ckpt 自身で自己進化させる
+        #    初期教師 (teacher_ckpt / アンサンブル) で高品質軌跡を生成し、到達後は best_ckpt 自身で自己進化させる
         if best_ckpt.exists() and (teacher_arena_score < 0.0 or best_arena_score >= teacher_arena_score - 1.5):
             sp_ckpt: Path | None = best_ckpt
-        elif has_init_spec:
-            sp_ckpt = Path(init_spec_str)
+        elif has_teacher_spec:
+            sp_ckpt = Path(teacher_spec_str)
         else:
             sp_ckpt = best_ckpt if best_ckpt.exists() else None
         use_best_for_sp = (sp_ckpt is not None) and (not args.fresh or it > 1 or bool(history))
@@ -376,15 +429,18 @@ def main() -> None:
             token_mask_prob=args.token_mask_prob,
             max_samples_per_run_per_epoch=args.samples_per_run,
             ranking_weight=args.ranking_weight,
+            distill_weight=args.distill_weight,
             duty_cycle=args.duty_cycle,
             use_gpu_guard=(not args.no_gpu_guard),
             seed=42 + it * 101,
         )
+        distill_src = teacher_spec_str if (args.distill_weight > 0.0 and has_teacher_spec) else None
         train_metrics = train_from_buffer(
             arrays=merged_arrays,
             out_checkpoint=cand_ckpt,
             cfg=train_cfg,
             warm_start_path=warm_start,
+            distill_teacher_path=distill_src,
             verbose=True,
         )
 

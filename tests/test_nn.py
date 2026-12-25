@@ -247,3 +247,100 @@ def test_soft_span_blend_ranking_loss_and_rollout_td(tmp_path: Path) -> None:
     p_bundle = bundle_ev.evaluate_state(st_sample)
     assert abs(p_bundle.win_prob - p_ens.win_prob) < 1e-6
     assert abs(p_bundle.expected_floor - p_ens.expected_floor) < 1e-5
+
+    # 6. C++ 決定化ホライゾン葉ノード出力・アクティブパワートークン・リークフリー戦闘再ランキングが一貫動作すること
+    from spire_ai.nn.inference import score_combat_horizon_leaves
+
+    b_env = SpireEnvironment("IRONCLAD", seed=101, ascension=20)
+    for _ in range(25):
+        if b_env.is_in_battle or b_env.is_done:
+            break
+        b_env.step(0)
+    assert b_env.is_in_battle
+    b_out = b_env.search_battle(determinizations=3, lookahead_turns=1, rng_seed=777)
+    assert len(b_out.candidates) >= 1
+    leaves0 = b_out.candidates[0].get_leaf_states()
+    assert 1 <= len(leaves0) <= 3
+    assert "cur_hp" in leaves0[0] and "outcome" in leaves0[0]
+
+    # active_powers が zone=1 カードトークンとしてエンコードされること
+    st_with_pwr = b_env.get_state()
+    st_with_pwr["battle"] = dict(st_with_pwr["battle"])
+    st_with_pwr["battle"]["active_powers"] = [{"id": 18, "name": "Demon Form", "amount": 3}]
+    enc_p = StateEncoder(version=3, encode_active_powers=True).encode(st_with_pwr)
+    assert int((enc_p.card_zones == 1).sum()) >= 1
+
+    st_for_leaf = dict(b_env.get_state())
+    st_for_leaf["battle"] = dict(st_for_leaf["battle"])
+    st_for_leaf["battle"]["is_elite"] = True
+    leaf_scores = score_combat_horizon_leaves(
+        base_state=st_for_leaf,
+        candidates=b_out.candidates,
+        evaluator=bundle_ev,
+        nn_battle_bonus=140.0,
+        top_k=4,
+    )
+    for sc_b, pred_b in leaf_scores.values():
+        assert sc_b >= -1e-6
+        assert 0.0 <= pred_b.battle_hp_ratio <= 1.0
+
+    # 7. C++ 連続戦闘評価重みベクトル (16次元) が初期値 1.0 で完全一致し、playout_battle とバンドル保存・復元が動作すること
+    from spire_ai import spire_core
+
+    w_names = spire_core.combat_eval_weight_names()
+    w_def = spire_core.get_default_combat_eval_weights()
+    assert len(w_names) == 16 and len(w_def) == 16
+    assert all(abs(x - 1.0) < 1e-12 for x in w_def)
+
+    b_out_explicit = b_env.search_battle(
+        determinizations=3,
+        lookahead_turns=1,
+        rng_seed=777,
+        eval_weights=[1.0] * 16,
+    )
+    assert [c.action_index for c in b_out_explicit.candidates] == [c.action_index for c in b_out.candidates]
+    for c1, c2 in zip(b_out_explicit.candidates, b_out.candidates):
+        assert abs(c1.mean_score - c2.mean_score) < 1e-9
+
+    custom_w = [1.05, 1.0, 1.0, 1.1, 1.15, 1.0, 1.05, 1.05, 1.0, 1.0, 1.0, 1.1, 1.1, 1.0, 1.0, 1.0]
+    play_res = b_env.playout_battle(determinizations=2, lookahead_turns=1, rng_seed=123, eval_weights=custom_w)
+    assert play_res["outcome"] in ("VICTORY", "LOSS", "UNDECIDED")
+    assert play_res["max_hp"] >= 1
+
+    bundle_cw_pt = save_ensemble_bundle(
+        ens_spec,
+        tmp_path / "bundled_with_cw.pt",
+        metrics={"score": 71.0},
+        combat_eval_weights=custom_w,
+    )
+    bundle_cw_ev = OracleEvaluator.from_checkpoint(bundle_cw_pt, device="cpu")
+    assert bundle_cw_ev.combat_eval_weights == tuple(custom_w)
+
+    # 8. 対数オッズ集約 (pool=logit) アンサンブルおよびマルチ教師ソフトターゲット蒸留学習が動作すること
+    logit_spec = f"{out_ckpt}@0.4;{large_ckpt}@0.6;pool=logit"
+    logit_ev = OracleEvaluator.from_checkpoint(logit_spec, device="cpu")
+    assert logit_ev.pool_mode == "logit"
+    p_logit = logit_ev.evaluate_state(st_sample)
+    assert 0.0 < p_logit.win_prob < 1.0
+
+    bundle_logit_pt = save_ensemble_bundle(logit_spec, tmp_path / "bundled_logit.pt")
+    bundle_logit_ev = OracleEvaluator.from_checkpoint(bundle_logit_pt, device="cpu")
+    assert bundle_logit_ev.pool_mode == "logit"
+    assert abs(bundle_logit_ev.evaluate_state(st_sample).win_prob - p_logit.win_prob) < 1e-6
+
+    distill_ckpt = tmp_path / "distilled.pt"
+    d_metrics = train_from_buffer(
+        arrays=merged,
+        out_checkpoint=distill_ckpt,
+        cfg=TrainConfig(
+            epochs=2,
+            batch_size=32,
+            distill_weight=0.35,
+            use_gpu_guard=False,
+            device="cpu",
+        ),
+        distill_teacher_path=bundle_logit_pt,
+        verbose=False,
+    )
+    assert distill_ckpt.exists()
+    assert "val_loss" in d_metrics

@@ -25,7 +25,7 @@ class LegalAction:
 
 @dataclass(frozen=True)
 class CombatCandidate:
-    """戦闘探索における 1 候補手の評価結果（思考可視化用）。"""
+    """戦闘探索における 1 候補手の評価結果（思考可視化＆ホライゾン葉評価用）。"""
 
     action_index: int
     bits: int
@@ -37,6 +37,13 @@ class CombatCandidate:
     win_rate: float
     lethal_rate: float
     sample_pv: tuple[str, ...]
+    _raw_cand: Any = None
+
+    def get_leaf_states(self) -> list[dict[str, Any]]:
+        """共通決定化ワールド（最大3件）のホライゾン到達葉ノード辞書リストを遅延取得する。"""
+        if self._raw_cand is not None and hasattr(self._raw_cand, "get_leaf_states"):
+            return list(self._raw_cand.get_leaf_states())
+        return []
 
 
 @dataclass(frozen=True)
@@ -90,6 +97,7 @@ class SpireEnvironment:
         inter_turn_beam: int = 4,
         max_actions_per_turn: int = 14,
         rng_seed: int = 42,
+        eval_weights: list[float] | None = None,
     ) -> CombatSearchOutput:
         """C++ ネイティブの不完全情報・複数ターン先読み戦闘探索を実行する。"""
         raw = self._core.search_battle(
@@ -99,6 +107,7 @@ class SpireEnvironment:
             inter_turn_beam=inter_turn_beam,
             max_actions_per_turn=max_actions_per_turn,
             rng_seed=rng_seed,
+            eval_weights=list(eval_weights) if eval_weights is not None else [],
         )
         candidates = tuple(
             CombatCandidate(
@@ -112,6 +121,7 @@ class SpireEnvironment:
                 win_rate=float(c.win_rate),
                 lethal_rate=float(c.lethal_rate),
                 sample_pv=tuple(str(s) for s in c.sample_pv),
+                _raw_cand=c,
             )
             for c in raw.candidates
         )
@@ -195,6 +205,33 @@ class SpireEnvironment:
     def get_state(self) -> dict[str, Any]:
         """現在状態の構造化辞書を返す。"""
         return dict(self._core.get_state_dict())
+
+    def playout_battle(
+        self,
+        determinizations: int = 4,
+        lookahead_turns: int = 2,
+        intra_turn_beam: int = 24,
+        inter_turn_beam: int = 4,
+        max_actions_per_turn: int = 14,
+        rng_seed: int = 42,
+        eval_weights: list[float] | None = None,
+        max_steps: int = 400,
+        fast_proxy: bool = False,
+    ) -> dict[str, Any]:
+        """現在の戦闘盤面から戦闘終了まで C++ 内部で一括プレイアウトする（戦闘評価重み学習用）。"""
+        return dict(
+            self._core.playout_battle(
+                determinizations=determinizations,
+                lookahead_turns=lookahead_turns,
+                intra_turn_beam=intra_turn_beam,
+                inter_turn_beam=inter_turn_beam,
+                max_actions_per_turn=max_actions_per_turn,
+                rng_seed=rng_seed,
+                eval_weights=list(eval_weights) if eval_weights is not None else [],
+                max_steps=max_steps,
+                fast_proxy=fast_proxy,
+            )
+        )
 
     def rollout_random(self, rng_seed: int = 42, max_steps: int = 50000) -> dict[str, Any]:
         """C++ ネイティブのランダムプレイアウトを実行する（速度計測・検証用）。"""

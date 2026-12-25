@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from spire_ai.nn.gpu_guard import GpuLoadGuard
-from spire_ai.nn.inference import save_checkpoint
+from spire_ai.nn.inference import _load_models_and_meta_from_spec, save_checkpoint
 from spire_ai.nn.model import OracleModelConfig, SpireOracleNet
 
 
@@ -69,9 +69,10 @@ class TrainConfig:
     dim_feedforward: int = 256
     token_mask_prob: float = 0.10
     max_samples_per_run_per_epoch: int = 28
-    battle_aux_weight: float = 0.35
+    battle_aux_weight: float = 0.65
     label_smoothing: float = 0.03
     ranking_weight: float = 0.40
+    distill_weight: float = 0.0
     advantage_weighting: bool = False
     patience: int = 5
     val_ratio: float = 0.15
@@ -180,9 +181,24 @@ def _compute_conditional_ranking_loss(
     cur_fl = g[:n, 5]     # 現在フロア / 56.0
     asc = g[:n, 6]        # アセンション / 20.0
     in_b = g[:n, 7]       # 戦闘フラグ (0 or 1)
+    is_b_mask = (in_b > 0.5)
 
-    true_score = batch["target_win"][:n] * 0.65 + batch["target_floor"][:n] * 0.35
-    pred_score = out["win_prob"][:n] * 0.65 + out["floor_progress"][:n] * 0.35
+    # 非戦闘サンプル間はマクロ統合価値 (0.65*win + 0.35*floor)、
+    # 戦闘ターン境界サンプル間はホライゾン葉統合価値 (0.45*battle_hp + 0.35*win + 0.20*floor) の優劣順位を学習する
+    macro_true = batch["target_win"][:n] * 0.65 + batch["target_floor"][:n] * 0.35
+    macro_pred = out["win_prob"][:n] * 0.65 + out["floor_progress"][:n] * 0.35
+    combat_true = (
+        batch["target_battle_hp"][:n] * 0.45
+        + batch["target_win"][:n] * 0.35
+        + batch["target_floor"][:n] * 0.20
+    )
+    combat_pred = (
+        out["battle_hp_ratio"][:n] * 0.45
+        + out["win_prob"][:n] * 0.35
+        + out["floor_progress"][:n] * 0.20
+    )
+    true_score = torch.where(is_b_mask, combat_true, macro_true)
+    pred_score = torch.where(is_b_mask, combat_pred, macro_pred)
 
     same_cond = (
         ((asc.unsqueeze(1) - asc.unsqueeze(0)).abs() < 0.03)
@@ -333,11 +349,64 @@ def _eval_gpu_tensors(
     }
 
 
+@torch.inference_mode()
+def _precompute_teacher_soft_targets(
+    teacher_spec: str | Path,
+    train_tensors: dict[str, torch.Tensor],
+    in_keys: tuple[str, ...],
+    device: torch.device,
+    use_amp: bool,
+    distill_weight: float,
+) -> None:
+    """マルチ教師アンサンブルで訓練テンソルを一括事前推論し、低分散ソフトターゲットをブレンドする。
+
+    1回だけ一括推論した直後に教師モデル群を解放するため、エポック中の追加推論コスト・VRAM圧迫はゼロになる。
+    """
+    beta = max(0.0, min(1.0, float(distill_weight)))
+    if beta <= 0.0:
+        return
+    t_models, t_weights, _, pool_mode = _load_models_and_meta_from_spec(teacher_spec, device)
+    n_total = int(train_tensors["target_win"].size(0))
+    use_logit_pool = (pool_mode == "logit") and (len(t_models) > 1)
+    bs = 1024
+
+    t_win = torch.empty_like(train_tensors["target_win"])
+    t_fl = torch.empty_like(train_tensors["target_floor"])
+    t_bhp = torch.empty_like(train_tensors["target_battle_hp"])
+
+    for start in range(0, n_total, bs):
+        end = min(n_total, start + bs)
+        inp = {k: train_tensors[k][start:end] for k in in_keys}
+        w_acc = torch.zeros(end - start, device=device, dtype=torch.float32)
+        fl_acc = torch.zeros(end - start, device=device, dtype=torch.float32)
+        bhp_acc = torch.zeros(end - start, device=device, dtype=torch.float32)
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
+            for m, w in zip(t_models, t_weights):
+                out = m(**inp)
+                if use_logit_pool:
+                    w_acc = w_acc + out["win_logit"].float() * float(w)
+                else:
+                    w_acc = w_acc + out["win_prob"].float() * float(w)
+                fl_acc = fl_acc + out["floor_progress"].float() * float(w)
+                bhp_acc = bhp_acc + out["battle_hp_ratio"].float() * float(w)
+        if use_logit_pool:
+            w_acc = torch.sigmoid(w_acc.clamp(-30.0, 30.0))
+        t_win[start:end] = w_acc.clamp(0.0, 1.0)
+        t_fl[start:end] = fl_acc.clamp(0.0, 1.0)
+        t_bhp[start:end] = bhp_acc.clamp(0.0, 1.0)
+
+    train_tensors["target_win"] = (1.0 - beta) * train_tensors["target_win"] + beta * t_win
+    train_tensors["target_floor"] = (1.0 - beta) * train_tensors["target_floor"] + beta * t_fl
+    train_tensors["target_battle_hp"] = (1.0 - beta) * train_tensors["target_battle_hp"] + beta * t_bhp
+    del t_models
+
+
 def train_from_buffer(
     arrays: dict[str, np.ndarray],
     out_checkpoint: str | Path,
     cfg: TrainConfig | None = None,
     warm_start_path: str | Path | None = None,
+    distill_teacher_path: str | Path | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """結合済みリプレイバッファ配列からモデルを学習し、最良重みを保存してメトリクスを返す。"""
@@ -400,6 +469,19 @@ def train_from_buffer(
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
     use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    if distill_teacher_path is not None and cfg.distill_weight > 0.0:
+        t_spec = str(distill_teacher_path).strip()
+        if t_spec and (";" in t_spec or "," in t_spec or Path(t_spec).exists()):
+            _precompute_teacher_soft_targets(
+                teacher_spec=t_spec,
+                train_tensors=train_tensors,
+                in_keys=in_keys,
+                device=device,
+                use_amp=use_amp,
+                distill_weight=cfg.distill_weight,
+            )
+            if verbose:
+                print(f"    [Distill] Precomputed teacher soft targets (weight={cfg.distill_weight:.2f})")
     guard = GpuLoadGuard(
         duty_cycle=cfg.duty_cycle,
         check_interval_steps=80,
