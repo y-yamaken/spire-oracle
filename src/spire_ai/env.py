@@ -89,6 +89,19 @@ class SpireEnvironment:
         """戦闘中の未観測情報（山札順・未来 RNG）のみを指定シードで再サンプリングする。"""
         self._core.determinize_battle(rng_seed)
 
+    def encode_policy_frame(
+        self,
+        target_heart: bool = True,
+        include_privileged: bool = False,
+        combat_id: int = 0,
+    ) -> dict[str, Any]:
+        """現在の環境状態を Pointer-Style Policy 用のバッチ長 1 NumPy フレーム辞書へ変換する。"""
+        return self._core.encode_policy_frame(
+            target_heart=target_heart,
+            include_privileged=include_privileged,
+            combat_id=combat_id,
+        )
+
     def search_battle(
         self,
         determinizations: int = 8,

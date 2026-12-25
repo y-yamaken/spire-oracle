@@ -2273,6 +2273,8 @@ static CombatSearchResult searchBattleSnapshotPy(
 
 }  // namespace spire
 
+#include "ppo_batch_env.hpp"
+
 PYBIND11_MODULE(spire_core, m) {
     m.doc() = "Slay the Spire 高速 C++ シミュレーター & 戦闘探索拡張 (sts_lightspeed ベース)";
 
@@ -2429,5 +2431,42 @@ PYBIND11_MODULE(spire_core, m) {
              py::arg("check_search") = false)
         .def("rollout_random", &spire::SpireEnv::rolloutRandom,
              py::arg("rng_seed") = 42,
-             py::arg("max_steps") = 50000);
+             py::arg("max_steps") = 50000)
+        .def("encode_policy_frame", [](const spire::SpireEnv &self, bool target_heart, bool include_privileged, int combat_id) {
+            spire::ppo::BatchFrameArrays out(1);
+            spire::ppo::encodeEnvSlotFrame(self, combat_id, target_heart, include_privileged, out.slotPtrs(0));
+            return out.toPyDict();
+        },
+             py::arg("target_heart") = true,
+             py::arg("include_privileged") = false,
+             py::arg("combat_id") = 0,
+             "単一 SpireEnv の現在状態を Pointer-Style Policy 用のバッチ長1 NumPy フレーム辞書へ高速変換する");
+
+    py::class_<spire::ppo::BatchSpireEnv>(m, "BatchSpireEnv")
+        .def(py::init<int, const std::string &, std::uint64_t, const std::vector<int> &, bool, int, bool>(),
+             py::arg("num_envs") = 16,
+             py::arg("character") = "IRONCLAD",
+             py::arg("start_seed") = 100000,
+             py::arg("ascension_schedule") = std::vector<int>{20},
+             py::arg("target_heart") = true,
+             py::arg("num_threads") = 8,
+             py::arg("auto_single") = true)
+        .def_readonly("num_envs", &spire::ppo::BatchSpireEnv::numEnvs)
+        .def_readwrite("reward_gamma", &spire::ppo::BatchSpireEnv::rewardGamma)
+        .def_readwrite("hp_potential_coef", &spire::ppo::BatchSpireEnv::hpPotentialCoef)
+        .def("observe", &spire::ppo::BatchSpireEnv::observe,
+             py::arg("include_privileged") = true)
+        .def("step", &spire::ppo::BatchSpireEnv::step,
+             py::arg("actions"),
+             py::arg("include_privileged") = true)
+        .def("compute_combat_exit_teacher", &spire::ppo::BatchSpireEnv::computeCombatExitTeacher,
+             py::arg("det") = 3,
+             py::arg("elite_det") = 4,
+             py::arg("boss_det") = 5,
+             py::arg("intra_beam") = 20,
+             py::arg("inter_beam") = 4,
+             py::arg("temperature") = 12.0f,
+             py::arg("rng_seed") = 77777)
+        .def("clone_env", &spire::ppo::BatchSpireEnv::cloneEnv, py::arg("idx"))
+        .def("slot_target_heart", &spire::ppo::BatchSpireEnv::slotTargetHeart, py::arg("idx"));
 }
