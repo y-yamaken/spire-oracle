@@ -474,7 +474,11 @@ inline void encodeEnvSlotFrame(
     const float curHp = static_cast<float>(env.curHp());
     const float maxHp = static_cast<float>(std::max(1, env.maxHp()));
     const float gold = static_cast<float>(env.gold());
-    const int potCap = std::max(1, inB ? static_cast<int>(bc.potionCapacity) : static_cast<int>(gc.potionCapacity));
+    const int potCap = std::clamp(
+        inB ? static_cast<int>(bc.potionCapacity) : static_cast<int>(gc.potionCapacity),
+        1,
+        kMaxPotions
+    );
     const auto &pots = inB ? bc.potions : gc.potions;
     int heldPotions = 0;
     for (int i = 0; i < potCap; ++i) {
@@ -1367,7 +1371,7 @@ public:
     int numThreads = 8;
     bool autoSingle = true;
     float rewardGamma = 0.9998f;
-    float hpPotentialCoef = 0.10f;
+    float hpPotentialCoef = 0.0f;
 
     std::vector<Slot> slots;
 
@@ -1477,14 +1481,15 @@ public:
 
             if (wasInBattle && !sl.env.inBattle) {
                 const bool alive = (sl.env.gc.outcome != GameOutcome::PLAYER_LOSS && sl.env.curHp() > 0);
+                const float postHp = alive
+                    ? std::clamp(static_cast<float>(sl.env.curHp()) / static_cast<float>(std::max(1, sl.env.maxHp())), 0.0f, 1.0f)
+                    : 0.0f;
                 if (progAcc != nullptr && alive) {
-                    if (wasBoss) *progAcc += 0.10f;
-                    else if (wasElite) *progAcc += 0.025f;
+                    if (wasBoss) *progAcc += 0.100f + 0.020f * postHp;
+                    else if (wasElite) *progAcc += 0.025f + 0.015f * postHp;
+                    else *progAcc += 0.008f + 0.012f * postHp;
                 }
                 if (combatEvents != nullptr && finishingCid >= 0) {
-                    const float postHp = alive
-                        ? std::clamp(static_cast<float>(sl.env.curHp()) / static_cast<float>(std::max(1, sl.env.maxHp())), 0.0f, 1.0f)
-                        : 0.0f;
                     combatEvents->push_back(CombatEndEvent{envId, finishingCid, postHp});
                 }
                 sl.activeCombatId = -1;
@@ -1587,14 +1592,15 @@ public:
 
                     if (wasInBattle && !sl.env.inBattle) {
                         const bool alive = (sl.env.gc.outcome != GameOutcome::PLAYER_LOSS && sl.env.curHp() > 0);
+                        const float postHp = alive
+                            ? std::clamp(static_cast<float>(sl.env.curHp()) / static_cast<float>(std::max(1, sl.env.maxHp())), 0.0f, 1.0f)
+                            : 0.0f;
                         if (alive) {
-                            if (wasBoss) rProg += 0.10f;
-                            else if (wasElite) rProg += 0.025f;
+                            if (wasBoss) rProg += 0.100f + 0.020f * postHp;
+                            else if (wasElite) rProg += 0.025f + 0.015f * postHp;
+                            else rProg += 0.008f + 0.012f * postHp;
                         }
                         if (finishingCid >= 0) {
-                            const float postHp = alive
-                                ? std::clamp(static_cast<float>(sl.env.curHp()) / static_cast<float>(std::max(1, sl.env.maxHp())), 0.0f, 1.0f)
-                                : 0.0f;
                             perEnvCombatEvents[i].push_back(CombatEndEvent{i, finishingCid, postHp});
                         }
                         sl.activeCombatId = -1;

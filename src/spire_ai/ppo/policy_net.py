@@ -537,9 +537,17 @@ class SpirePolicyNet(nn.Module):
         self,
         h: torch.Tensor,
         batch: dict[str, torch.Tensor],
+        value_trunk_grad_scale: float = 1.0,
     ) -> dict[str, torch.Tensor]:
         """幹表現 h から Pointer 方策ロジット・51-bin 分布価値・3 補助予測を出力する。"""
         h_glob = h[:, TOK_GLOBAL, :]  # [B, D]
+        if value_trunk_grad_scale <= 0.0:
+            h_val = h_glob.detach()
+        elif value_trunk_grad_scale < 1.0:
+            s = float(value_trunk_grad_scale)
+            h_val = h_glob * s + h_glob.detach() * (1.0 - s)
+        else:
+            h_val = h_glob
 
         h_src = _dispersed_gather(h, batch["act_src_tok"])
         h_dst = _dispersed_gather(h, batch["act_dst_tok"])
@@ -559,13 +567,13 @@ class SpirePolicyNet(nn.Module):
             safe_act_mask[empty_rows, 0] = True
         logits = raw_logits.float().masked_fill(~safe_act_mask, -1e9)
 
-        value_logits = self.value_head(h_glob).float()  # [B, 51]
+        value_logits = self.value_head(h_val).float()  # [B, 51]
         value_probs = F.softmax(value_logits, dim=-1)
         value = (value_probs * self.value_bin_centers.unsqueeze(0)).sum(dim=-1)
 
-        pwin_logit = self.aux_win_head(h_glob).squeeze(-1).float()
-        floors_pred = F.softplus(self.aux_floors_head(h_glob).squeeze(-1).float())
-        hp_pred = torch.sigmoid(self.aux_hp_head(h_glob).squeeze(-1).float())
+        pwin_logit = self.aux_win_head(h_val).squeeze(-1).float()
+        floors_pred = F.softplus(self.aux_floors_head(h_val).squeeze(-1).float())
+        hp_pred = torch.sigmoid(self.aux_hp_head(h_val).squeeze(-1).float())
 
         return {
             "logits": logits,
@@ -581,10 +589,14 @@ class SpirePolicyNet(nn.Module):
         h, _, _ = self._encode_trunk(batch)
         return self._decode_heads(h, batch)
 
-    def forward_with_critic(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def forward_with_critic(
+        self,
+        batch: dict[str, torch.Tensor],
+        value_trunk_grad_scale: float = 1.0,
+    ) -> dict[str, torch.Tensor]:
         """学習専用の順伝播: 公開ヘッド出力に加えて非対称山札順 Critic の 3 成分価値を返す。"""
         h, c_vec, token_mask = self._encode_trunk(batch)
-        out = self._decode_heads(h, batch)
+        out = self._decode_heads(h, batch, value_trunk_grad_scale=value_trunk_grad_scale)
         priv_draw = batch["priv_draw_order"]
         critic_comp = self.asymmetric_critic(
             h_detached=h.detach(),

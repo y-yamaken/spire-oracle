@@ -2274,6 +2274,7 @@ static CombatSearchResult searchBattleSnapshotPy(
 }  // namespace spire
 
 #include "ppo_batch_env.hpp"
+#include "gumbel_mcts.hpp"
 
 PYBIND11_MODULE(spire_core, m) {
     m.doc() = "Slay the Spire 高速 C++ シミュレーター & 戦闘探索拡張 (sts_lightspeed ベース)";
@@ -2440,7 +2441,10 @@ PYBIND11_MODULE(spire_core, m) {
              py::arg("target_heart") = true,
              py::arg("include_privileged") = false,
              py::arg("combat_id") = 0,
-             "単一 SpireEnv の現在状態を Pointer-Style Policy 用のバッチ長1 NumPy フレーム辞書へ高速変換する");
+             "単一 SpireEnv の現在状態を Pointer-Style Policy 用のバッチ長1 NumPy フレーム辞書へ高速変換する")
+        .def("determinize_world", [](spire::SpireEnv &self, std::uint64_t world_seed) {
+            spire::gumbel::determinizeSpireWorld(self, world_seed);
+        }, py::arg("world_seed"), "公開状態を保ったまま未公開の将来乱数・山札順・遭遇列を再サンプリングする");
 
     py::class_<spire::ppo::BatchSpireEnv>(m, "BatchSpireEnv")
         .def(py::init<int, const std::string &, std::uint64_t, const std::vector<int> &, bool, int, bool>(),
@@ -2469,4 +2473,43 @@ PYBIND11_MODULE(spire_core, m) {
              py::arg("rng_seed") = 77777)
         .def("clone_env", &spire::ppo::BatchSpireEnv::cloneEnv, py::arg("idx"))
         .def("slot_target_heart", &spire::ppo::BatchSpireEnv::slotTargetHeart, py::arg("idx"));
+
+    py::class_<spire::gumbel::BatchGumbelEnv>(m, "BatchGumbelEnv")
+        .def(py::init<int, const std::string &, std::uint64_t, const std::vector<int> &, bool, int, bool>(),
+             py::arg("num_envs") = 32,
+             py::arg("character") = "IRONCLAD",
+             py::arg("start_seed") = 300000,
+             py::arg("ascension_schedule") = std::vector<int>{20},
+             py::arg("target_heart") = true,
+             py::arg("num_threads") = 12,
+             py::arg("auto_single") = true)
+        .def_property_readonly("num_envs", &spire::gumbel::BatchGumbelEnv::numEnvs)
+        .def("observe", [](spire::gumbel::BatchGumbelEnv &self, bool include_privileged) {
+            return self.baseEnv.observe(include_privileged);
+        }, py::arg("include_privileged") = false)
+        .def("reset_fixed_panel", &spire::gumbel::BatchGumbelEnv::resetFixedPanel,
+             py::arg("seeds"),
+             py::arg("ascensions"),
+             py::arg("target_hearts"))
+        .def("enable_self_play_auto_reset", &spire::gumbel::BatchGumbelEnv::enableSelfPlayAutoReset)
+        .def("all_fixed_finished", &spire::gumbel::BatchGumbelEnv::allFixedFinished)
+        .def("get_fixed_panel_results", &spire::gumbel::BatchGumbelEnv::getFixedPanelResults)
+        .def("begin_move_search", &spire::gumbel::BatchGumbelEnv::beginMoveSearch,
+             py::arg("num_sims") = 64,
+             py::arg("num_worlds") = 8,
+             py::arg("max_depth") = 20,
+             py::arg("gumbel_k") = 16,
+             py::arg("wave_size") = 8,
+             py::arg("c_puct") = 1.5f,
+             py::arg("c_scale") = 4.0f,
+             py::arg("add_gumbel_noise") = true,
+             py::arg("rng_seed") = 12345)
+        .def("collect_search_leaves", &spire::gumbel::BatchGumbelEnv::collectSearchLeaves)
+        .def("submit_search_leaves", &spire::gumbel::BatchGumbelEnv::submitSearchLeaves,
+             py::arg("log_probs"),
+             py::arg("values"))
+        .def("finish_move_and_step", &spire::gumbel::BatchGumbelEnv::finishMoveAndStep,
+             py::arg("temperature") = 0.0f,
+             py::arg("include_privileged") = true,
+             py::arg("rng_seed") = 54321);
 }

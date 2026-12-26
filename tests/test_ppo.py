@@ -10,6 +10,9 @@ import torch
 from spire_ai import spire_core
 from spire_ai.bridge.comm_parser import CommAction
 from spire_ai.ppo import (
+    GumbelAlphaZeroTrainer,
+    GumbelReplayBuffer,
+    GumbelSearchParams,
     HybridTeacherDistiller,
     PPOTrainConfig,
     PPOTrainer,
@@ -17,9 +20,11 @@ from spire_ai.ppo import (
     PolicyModelConfig,
     SpirePolicyAgent,
     SpirePolicyNet,
+    collect_gumbel_selfplay,
     collect_rollout,
     compute_macro_micro_gae,
     encode_comm_public_frame,
+    evaluate_gumbel_fixed_panel,
     hl_gauss_loss,
     hl_gauss_probs,
     load_policy_checkpoint,
@@ -210,3 +215,65 @@ def test_kickstart_and_ppo_end_to_end_cycle_and_agent(tmp_path: Path) -> None:
     c_pred = agent.evaluate_comm_frame(comm_state, comm_actions)
     assert np.isclose(c_pred["probs"][:2].sum(), 1.0, atol=1e-4)
     assert encode_comm_public_frame(comm_state, comm_actions)["priv_draw_order"].max() == -1
+
+
+def test_gumbel_alphazero_world_determinization_and_selfplay_cycle() -> None:
+    """ワールド決定化の公開状態保持と BatchGumbelEnv による自己対戦・学習・固定パネル評価を検証する。"""
+    e1 = spire_core.SpireEnv("IRONCLAD", 4002, 20)
+    f_before = e1.encode_policy_frame(target_heart=True, include_privileged=False)
+    e2 = e1.clone()
+    e2.determinize_world(888888)
+    f_after = e2.encode_policy_frame(target_heart=True, include_privileged=False)
+    assert np.array_equal(f_before["global_feats"], f_after["global_feats"])
+    assert np.array_equal(f_before["boss_id"], f_after["boss_id"])
+
+    model = SpirePolicyNet(PolicyModelConfig.preset("tiny"))
+    trainer = GumbelAlphaZeroTrainer(model=model, device="cpu", lr=3e-4)
+    genv = spire_core.BatchGumbelEnv(num_envs=4, start_seed=700000, num_threads=2)
+    params = GumbelSearchParams(num_sims=6, num_worlds=2, max_depth=3, wave_size=2, temperature=0.2)
+
+    tracker = spire_ai_tracker = None
+    from spire_ai.ppo import PersistentEpisodeTracker
+
+    spire_ai_tracker = PersistentEpisodeTracker(num_envs=4, gamma=0.9998)
+    replay = GumbelReplayBuffer(max_chunks=4)
+    total_decisions = 0
+    total_leaves = 0
+    for round_idx in range(12):
+        chunk, elites, sp_stats = collect_gumbel_selfplay(
+            genv=genv,
+            search_model=trainer.ema.shadow,
+            learner_model=trainer.model,
+            device="cpu",
+            num_steps=16,
+            params=params,
+            base_seed=111 + round_idx * 97,
+            tracker=spire_ai_tracker,
+        )
+        total_decisions += int(sp_stats["decisions"])
+        total_leaves += int(sp_stats["mcts_leaves"])
+        if chunk is not None:
+            assert np.allclose(chunk["improved_probs"].sum(axis=1), 1.0, atol=1e-4)
+            replay.add_chunk(chunk, elites)
+        if replay.total_samples >= 16:
+            break
+
+    assert total_decisions >= 64 and total_leaves > 0
+    assert replay.total_samples >= 16
+    tr_stats = trainer.train_steps(replay, num_updates=2, batch_size=8, min_replay_samples=16)
+    assert np.isfinite(tr_stats["pi_loss"]) and np.isfinite(tr_stats["val_loss"])
+    assert tr_stats["pi_loss"] > 0.0
+
+    panel_res = evaluate_gumbel_fixed_panel(
+        model=trainer.ema.shadow,
+        device="cpu",
+        a0_seeds=[500, 501],
+        a20_seeds=[800, 801],
+        num_sims=4,
+        num_worlds=2,
+        max_depth=3,
+        wave_size=2,
+        num_threads=2,
+    )
+    assert panel_res["a0_runs"] == 2 and panel_res["a20_runs"] == 2
+

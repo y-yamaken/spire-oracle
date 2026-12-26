@@ -1,5 +1,7 @@
-// MSVC STL 互換版 fixed_list.h（arr.begin()/end() の代わりに arr.data() を使用）
-// third_party/sts_lightspeed を無改変のまま MSVC / Clang / GCC でビルドするための互換ヘッダ。
+// MSVC / Clang / GCC 共通 STL 互換 & 容量境界保護版 fixed_list.h
+// - arr.begin()/end() の代わりに arr.data() を使用し MSVC T* イテレータ互換を確保
+// - push_back / insert / resize / operator[] / pop_back 全操作に厳密な capacity 境界ガードを入れ、
+//   Anger 等による大量カード増殖時の stack smashing (バッファオーバーラン) を物理的に根絶する
 
 #ifndef STS_LIGHTSPEED_FIXEDLIST_H
 #define STS_LIGHTSPEED_FIXEDLIST_H
@@ -14,7 +16,7 @@ namespace sts {
     class fixed_list {
     private:
         int list_size = 0;
-        std::array<T, capacity> arr;
+        std::array<T, capacity> arr{};
 
     public:
         typedef T* iterator;
@@ -22,10 +24,12 @@ namespace sts {
 
         fixed_list() = default;
         fixed_list(const fixed_list &rhs) = default;
-        fixed_list(int size) noexcept : list_size(size) {}
+        fixed_list(int size) noexcept
+            : list_size(size < 0 ? 0 : (size > capacity ? capacity : size)) {}
 
         fixed_list(std::initializer_list<T> l) {
             for (auto x : l) {
+                if (list_size >= capacity) break;
                 arr[list_size++] = x;
             }
         }
@@ -51,11 +55,13 @@ namespace sts {
         }
 
         T& operator[](int idx) {
-            return arr[idx];
+            const int safeIdx = (idx < 0) ? 0 : ((idx >= capacity) ? (capacity - 1) : idx);
+            return arr[safeIdx];
         }
 
         const T& operator[](int idx) const {
-            return arr[idx];
+            const int safeIdx = (idx < 0) ? 0 : ((idx >= capacity) ? (capacity - 1) : idx);
+            return arr[safeIdx];
         }
 
         T& front() {
@@ -67,38 +73,47 @@ namespace sts {
         }
 
         T& back() {
-            return arr[list_size - 1];
+            return arr[list_size > 0 ? (list_size - 1) : 0];
         }
 
         const T& back() const {
-            return arr[list_size - 1];
+            return arr[list_size > 0 ? (list_size - 1) : 0];
         }
 
         T pop_back() noexcept {
+            if (list_size <= 0) return arr[0];
             return arr[--list_size];
         }
 
         void insert(int idx, T t) {
+            if (idx < 0) idx = 0;
+            if (list_size >= capacity) {
+                if (idx < capacity) {
+                    arr[idx] = std::move(t);
+                }
+                return;
+            }
+            if (idx > list_size) idx = list_size;
             for (int i = list_size; i > idx; --i) {
                 arr[i] = arr[i - 1];
             }
-            arr[idx] = t;
-            list_size++;
+            arr[idx] = std::move(t);
+            ++list_size;
         }
 
         void insert(iterator it, T t) {
-            for (T* i = arr.data() + capacity - 1; i != it; --i) {
-                *i = *(i - 1);
-            }
-            *it = t;
-            list_size++;
+            const int idx = static_cast<int>(it - arr.data());
+            insert(idx, std::move(t));
         }
 
         void push_back(T t) {
-            arr[list_size++] = std::move(t);
+            if (list_size < capacity) {
+                arr[list_size++] = std::move(t);
+            }
         }
 
         void remove(int idx) {
+            if (idx < 0 || idx >= list_size) return;
             while (idx + 1 < list_size) {
                 arr[idx] = arr[idx + 1];
                 ++idx;
@@ -107,15 +122,14 @@ namespace sts {
         }
 
         void erase(iterator it) {
-            while ((it + 1) != end()) {
-                *it = *(it + 1);
-                ++it;
-            }
-            --list_size;
+            const int idx = static_cast<int>(it - arr.data());
+            remove(idx);
         }
 
         void remove_back() {
-            --list_size;
+            if (list_size > 0) {
+                --list_size;
+            }
         }
 
         [[nodiscard]] bool empty() const {
@@ -127,7 +141,7 @@ namespace sts {
         }
 
         void resize(int size) {
-            list_size = size;
+            list_size = (size < 0) ? 0 : ((size > capacity) ? capacity : size);
         }
     };
 

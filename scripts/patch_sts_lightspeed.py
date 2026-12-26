@@ -381,6 +381,255 @@ def patch_game_context_events_and_buffers() -> bool:
     return False
 
 
+def patch_fixed_list_and_combat_buffers() -> bool:
+    """fixed_list.h の全操作に容量境界ガードを入れ、戦闘・レリック一時スタック上限を拡張して stack smashing を根絶する。"""
+    changed = False
+
+    # 1. fixed_list.h の全メソッドに厳密な境界保護を追加
+    fl_path = STS_ROOT / "include" / "data_structure" / "fixed_list.h"
+    fl_text = fl_path.read_text(encoding="utf-8")
+    new_fl = fl_text
+    if "STS_FIXED_LIST_HARDENED" not in new_fl:
+        new_fl = """//
+// Created by gamerpuppy on 6/24/2021.
+// STS_FIXED_LIST_HARDENED: capacity bounds protection against stack smashing
+//
+
+#ifndef STS_LIGHTSPEED_FIXEDLIST_H
+#define STS_LIGHTSPEED_FIXEDLIST_H
+
+#include <algorithm>
+#include <array>
+
+namespace sts {
+
+    template<typename T, int capacity>
+    class fixed_list {
+    private:
+        int list_size = 0;
+        std::array<T, capacity> arr{};
+
+    public:
+        typedef T* iterator;
+        typedef const T* const_iterator;
+
+        fixed_list() = default;
+        fixed_list(const fixed_list &rhs) = default;
+        fixed_list(int size) noexcept
+            : list_size(size < 0 ? 0 : (size > capacity ? capacity : size)) {}
+
+        fixed_list(std::initializer_list<T> l) {
+            for (auto x : l) {
+                if (list_size >= capacity) break;
+                arr[list_size++] = x;
+            }
+        }
+
+        int size() const {
+            return list_size;
+        }
+
+        iterator begin() {
+            return arr.begin();
+        }
+
+        const_iterator begin() const {
+            return arr.begin();
+        }
+
+        iterator end() {
+            return arr.begin() + list_size;
+        }
+
+        const_iterator end() const {
+            return arr.begin() + list_size;
+        }
+
+        T& operator[](int idx) {
+            const int safeIdx = (idx < 0) ? 0 : ((idx >= capacity) ? (capacity - 1) : idx);
+            return arr[safeIdx];
+        }
+
+        const T& operator[](int idx) const {
+            const int safeIdx = (idx < 0) ? 0 : ((idx >= capacity) ? (capacity - 1) : idx);
+            return arr[safeIdx];
+        }
+
+        T& front() {
+            return arr[0];
+        }
+
+        const T& front() const {
+            return arr[0];
+        }
+
+        T& back() {
+            return arr[list_size > 0 ? (list_size - 1) : 0];
+        }
+
+        const T& back() const {
+            return arr[list_size > 0 ? (list_size - 1) : 0];
+        }
+
+        T pop_back() noexcept {
+            if (list_size <= 0) return arr[0];
+            return arr[--list_size];
+        }
+
+        void insert(int idx, T t) {
+            if (idx < 0) idx = 0;
+            if (list_size >= capacity) {
+                if (idx < capacity) {
+                    arr[idx] = std::move(t);
+                }
+                return;
+            }
+            if (idx > list_size) idx = list_size;
+            for (int i = list_size; i > idx; --i) {
+                arr[i] = arr[i - 1];
+            }
+            arr[idx] = std::move(t);
+            ++list_size;
+        }
+
+        void insert(iterator it, T t) {
+            const int idx = static_cast<int>(it - arr.begin());
+            insert(idx, std::move(t));
+        }
+
+        void push_back(T t) {
+            if (list_size < capacity) {
+                arr[list_size++] = std::move(t);
+            }
+        }
+
+        void remove(int idx) {
+            if (idx < 0 || idx >= list_size) return;
+            while (idx + 1 < list_size) {
+                arr[idx] = arr[idx + 1];
+                ++idx;
+            }
+            --list_size;
+        }
+
+        void erase(iterator it) {
+            const int idx = static_cast<int>(it - arr.begin());
+            remove(idx);
+        }
+
+        void remove_back() {
+            if (list_size > 0) {
+                --list_size;
+            }
+        }
+
+        [[nodiscard]] bool empty() const {
+            return list_size == 0;
+        }
+
+        void clear() {
+            list_size = 0;
+        }
+
+        void resize(int size) {
+            list_size = (size < 0) ? 0 : ((size > capacity) ? capacity : size);
+        }
+    };
+
+}
+
+#endif // STS_LIGHTSPEED_FIXEDLIST_H
+"""
+    if new_fl != fl_text:
+        fl_path.write_text(new_fl, encoding="utf-8")
+        changed = True
+
+    # 2. CardManager::MAX_GROUP_SIZE (64 -> 256: Anger / Status 大量増殖時の Stasis / Violence 溢れ防止)
+    cm_path = STS_ROOT / "include" / "combat" / "CardManager.h"
+    cm_text = cm_path.read_text(encoding="utf-8")
+    new_cm = cm_text.replace("static constexpr int MAX_GROUP_SIZE = 64;", "static constexpr int MAX_GROUP_SIZE = 256;", 1)
+    if new_cm != cm_text:
+        cm_path.write_text(new_cm, encoding="utf-8")
+        changed = True
+
+    # 3. BattleContext::initRelics の戦闘開始レリック一時リスト容量拡張
+    bc_path = STS_ROOT / "src" / "combat" / "BattleContext.cpp"
+    bc_text = bc_path.read_text(encoding="utf-8")
+    new_bc = (
+        bc_text.replace("fixed_list<RelicId, 4> atBattleStartPreDraw;", "fixed_list<RelicId, 32> atBattleStartPreDraw;", 1)
+        .replace("fixed_list<RelicId, 8> atBattleStart;", "fixed_list<RelicId, 32> atBattleStart;", 1)
+        .replace("fixed_list<RelicId, 2> atTurnStartPostDraw;", "fixed_list<RelicId, 32> atTurnStartPostDraw;", 1)
+    )
+    if new_bc != bc_text:
+        bc_path.write_text(new_bc, encoding="utf-8")
+        changed = True
+
+    # 4. MonsterSpecific.cpp stasisHelper の rarity 配列境界保護 & std::vector 化
+    ms_path = STS_ROOT / "src" / "combat" / "MonsterSpecific.cpp"
+    ms_text = ms_path.read_text(encoding="utf-8")
+    new_ms = (
+        ms_text.replace(
+            "        int rarity = static_cast<int>(getCardRarity(it->id));\n        ++cardRarityCounts[rarity];",
+            "        int rarity = static_cast<int>(getCardRarity(it->id));\n        if (rarity >= 0 && rarity < 6) ++cardRarityCounts[rarity];",
+            1,
+        )
+        .replace(
+            "    fixed_list<StasisPair, CardManager::MAX_GROUP_SIZE> idxList;",
+            "    std::vector<StasisPair> idxList;",
+            1,
+        )
+        .replace(
+            "    const auto idxListSelectIdx = rng.random(idxList.size()-1);",
+            "    const auto idxListSelectIdx = rng.random(static_cast<int>(idxList.size()) - 1);",
+            1,
+        )
+    )
+    if new_ms != ms_text:
+        ms_path.write_text(new_ms, encoding="utf-8")
+        changed = True
+
+    # 5. Actions.cpp ViolenceAction の attackIdxList を std::vector<int> 化 & 符号付きサイズ保護
+    ac_path = STS_ROOT / "src" / "combat" / "Actions.cpp"
+    ac_text = ac_path.read_text(encoding="utf-8")
+    new_ac = (
+        ac_text.replace(
+            "        fixed_list<int,CardManager::MAX_GROUP_SIZE> attackIdxList;",
+            "        std::vector<int> attackIdxList;",
+            1,
+        )
+        .replace(
+            "                    const auto randomIdx = bc.cardRandomRng.random(attackIdxList.size() - 1);",
+            "                    const auto randomIdx = bc.cardRandomRng.random(static_cast<int>(attackIdxList.size()) - 1);",
+            1,
+        )
+        .replace(
+            "                    attackIdxList.insert(randomIdx, i);",
+            "                    attackIdxList.insert(attackIdxList.begin() + randomIdx, i);",
+            1,
+        )
+        .replace(
+            "        int removeIdxs[4];\n        // hack to do this faster: the attackList is just pushed forward by i so we skip removing from bottom\n        int i = 0;\n        for (; i < count; ++i) {",
+            "        std::vector<int> removeIdxs(std::max(0, count));\n        int i = 0;\n        for (; i < count; ++i) {",
+            1,
+        )
+        .replace(
+            "            if (attackIdxList.size()-i <= 0) {",
+            "            if (static_cast<int>(attackIdxList.size()) - i <= 0) {",
+            1,
+        )
+        .replace(
+            "        std::sort(removeIdxs, removeIdxs+i);",
+            "        std::sort(removeIdxs.begin(), removeIdxs.begin() + i);",
+            1,
+        )
+    )
+    if new_ac != ac_text:
+        ac_path.write_text(new_ac, encoding="utf-8")
+        changed = True
+
+    return changed
+
+
 def main() -> None:
     if not STS_ROOT.exists():
         raise FileNotFoundError(f"sts_lightspeed が見つかりません: {STS_ROOT}")
@@ -389,10 +638,12 @@ def main() -> None:
     agent_changed = patch_simple_agent_cpp()
     key_changed = patch_game_action_sapphire_key()
     ctx_changed = patch_game_context_events_and_buffers()
+    fl_changed = patch_fixed_list_and_combat_buffers()
     print(
         f"[patch_sts_lightspeed] headers={hdr_count}, "
         f"Map.cpp={map_changed}, SimpleAgent.cpp={agent_changed}, "
-        f"GameAction.cpp={key_changed}, GameContext.cpp={ctx_changed}"
+        f"GameAction.cpp={key_changed}, GameContext.cpp={ctx_changed}, "
+        f"FixedList={fl_changed}"
     )
 
 
